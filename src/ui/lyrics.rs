@@ -901,6 +901,7 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
         app,
         &mut text,
         &now,
+        Color32::WHITE,
         theme::regular(14.0),
         Color32::from_gray(225),
         align,
@@ -911,10 +912,11 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
 /// the player bar: the title opens the album (or the show, for a podcast),
 /// an artist opens their page. The labels keep the sizes and colours the
 /// view already had; the hover underline is the only sign they are links.
-fn clickable_track_text(
+pub(super) fn clickable_track_text(
     app: &mut App,
     ui: &mut egui::Ui,
     now: &NowPlaying,
+    title_color: Color32,
     subtitle_font: egui::FontId,
     subtitle_color: Color32,
     align: Align,
@@ -922,9 +924,9 @@ fn clickable_track_text(
     // A title with nowhere to go reads as plain text: only a real
     // destination earns the link's underline, as with the artists below.
     let title = if now.album_id.is_some() || now.show_id.is_some() {
-        theme::link(ui, &now.title, theme::semibold(22.0), Color32::WHITE)
+        theme::link(ui, &now.title, theme::semibold(22.0), title_color)
     } else {
-        theme::text(ui, &now.title, theme::semibold(22.0), Color32::WHITE)
+        theme::text(ui, &now.title, theme::semibold(22.0), title_color)
     };
     if title.clicked() {
         if let Some(id) = &now.album_id {
@@ -1277,6 +1279,7 @@ fn track_heading(app: &mut App, ui: &mut egui::Ui) {
                     app,
                     ui,
                     &now,
+                    Color32::WHITE,
                     theme::regular(13.0),
                     Color32::from_gray(235),
                     Align::Min,

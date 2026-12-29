@@ -79,7 +79,9 @@ Spotifast uses separate credentials for Web API access and local playback:
    per run; artist overviews are revalidated after ten minutes while viewed. A
    failed first read leaves the column out; an artist refresh keeps previously
    received counts visible. The artist query also carries the monthly listeners
-   shown on the artist page. The album query also says which of its songs this
+   shown on the artist page, and the picture and biography the **Now playing**
+   panel shows with them. While that panel is open it reads the playing song's
+   first artist this way. They are kept in memory until sign-out. The album query also says which of its songs this
    account cannot play, and the album page greys them out: the Web API's album
    songs, asked for without a market, never say.
 

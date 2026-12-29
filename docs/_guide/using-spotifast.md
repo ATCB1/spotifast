@@ -787,6 +787,20 @@ Volume mixers show the stream as **Spotifast**, with its icon, playing
 **Spotify playback**, on PipeWire and PulseAudio. The mixer remembers its
 volume for Spotifast alone.
 
+## Now playing
+
+Click the cover in the player bar to open the song in a panel on the right:
+its cover as wide as the panel, its lyrics, and its artist. Click the cover
+again, or the panel's close button, to put it away. The panel takes the place
+of the Queue, Lyrics or Listening activity panel, and shares the Queue's width.
+
+The lyrics follow the song; click a line to jump to it. The buttons above them
+open the Lyrics panel and full screen lyrics. A song without lyrics leaves
+them out. Under them are the artist's picture, monthly listeners and
+biography, with a button to follow them. The large cover opens the album, as
+the song's title in the player bar does. The picture, listeners and biography
+need playback on this computer.
+
 ## Listening activity
 
 The people button in the top bar opens what the people you follow on Spotify

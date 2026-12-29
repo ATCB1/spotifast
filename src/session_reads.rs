@@ -392,6 +392,16 @@ pub struct PageMetadata {
     /// so it never says.
     pub unplayable: HashSet<String>,
     pub upcoming: Option<crate::prerelease::UpcomingRelease>,
+    /// An artist's picture and biography.
+    pub about: Option<ArtistAbout>,
+}
+
+/// What an artist's overview says of the artist, for the Now playing panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArtistAbout {
+    pub image_url: Option<String>,
+    /// Plain text, without the links Spotify writes into it.
+    pub biography: Option<String>,
 }
 
 /// Read song play counts and, for albums, which songs cannot play, and for
@@ -407,6 +417,7 @@ pub async fn page_metadata(
     let mut counts = HashMap::new();
     let mut unplayable = HashSet::new();
     let mut upcoming = None;
+    let mut about = None;
     match crate::util::uri_kind(uri) {
         Some("album") => {
             let mut offset = 0;
@@ -455,10 +466,11 @@ pub async fn page_metadata(
                 ),
                 "Spotify could not return this artist overview"
             );
-            upcoming = upcoming_release(
-                body.pointer("/data/artistUnion")
-                    .ok_or_else(|| anyhow::anyhow!("missing artist overview"))?,
-            );
+            let artist = body
+                .pointer("/data/artistUnion")
+                .ok_or_else(|| anyhow::anyhow!("missing artist overview"))?;
+            upcoming = upcoming_release(artist);
+            about = Some(artist_about(artist));
             let top = body
                 .pointer("/data/artistUnion/discography/topTracks")
                 .ok_or_else(|| anyhow::anyhow!("Spotify answered without the popular songs"))?;
@@ -473,7 +485,34 @@ pub async fn page_metadata(
         play_counts: counts,
         unplayable,
         upcoming,
+        about,
     })
+}
+
+/// An artist's widest picture and their biography, where the overview has
+/// them.
+fn artist_about(artist: &serde_json::Value) -> ArtistAbout {
+    let image_url = artist
+        .pointer("/visuals/avatarImage/sources")
+        .and_then(|sources| sources.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|source| {
+            let url = source.get("url")?.as_str()?;
+            let width = source.get("width").and_then(|width| width.as_u64());
+            Some((width.unwrap_or(0), url))
+        })
+        .max_by_key(|(width, _)| *width)
+        .map(|(_, url)| url.to_owned());
+    let biography = artist
+        .pointer("/profile/biography/text")
+        .and_then(|text| text.as_str())
+        .map(|text| crate::util::strip_html(text).trim().to_owned())
+        .filter(|text| !text.is_empty());
+    ArtistAbout {
+        image_url,
+        biography,
+    }
 }
 
 /// An artist's upcoming release. One this app cannot read is logged and left
@@ -2685,6 +2724,30 @@ mod tests {
         }}});
         assert_eq!(super::monthly_listeners(&body), Some(8_123_456));
         assert_eq!(super::monthly_listeners(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn an_artist_overview_carries_a_picture_and_a_plain_biography() {
+        let artist = serde_json::json!({
+            "profile": {"biography": {"text":
+                "Formed with <a href=\"spotify:artist:b\">Fog &amp; Lake</a> in 2014. "}},
+            "visuals": {"avatarImage": {"sources": [
+                {"url": "https://i.scdn.co/image/small", "width": 160, "height": 160},
+                {"url": "https://i.scdn.co/image/large", "width": 640, "height": 640},
+                {"url": "https://i.scdn.co/image/middle", "width": 320, "height": 320},
+            ]}},
+        });
+        assert_eq!(
+            super::artist_about(&artist),
+            super::ArtistAbout {
+                image_url: Some("https://i.scdn.co/image/large".into()),
+                biography: Some("Formed with Fog & Lake in 2014.".into()),
+            }
+        );
+        let bare = serde_json::json!({
+            "profile": {"biography": {"text": ""}}, "visuals": {"avatarImage": null}
+        });
+        assert_eq!(super::artist_about(&bare), super::ArtistAbout::default());
     }
 
     /// A lost reply is uncertain, including when the server accepted the write.

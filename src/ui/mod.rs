@@ -14,6 +14,7 @@ mod line;
 pub mod login;
 mod lyrics;
 pub mod new_releases;
+mod now_playing;
 pub mod palette;
 pub mod player_bar;
 mod prerelease;
@@ -113,6 +114,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if app.show_friends_panel {
             friends::side_panel(app, ui);
         }
+        if app.show_now_playing_panel {
+            now_playing::side_panel(app, ui);
+        }
         central(app, ui);
     }
     keep_room_for_panels(app, ctx);
@@ -179,7 +183,7 @@ fn keep_room_for_panels(app: &App, ctx: &Context) {
     let width = main_min_width(
         topbar::least_width(ctx),
         panels && app.settings.sidebar_visible,
-        panels && (app.show_queue_panel || app.show_lyrics_panel || app.show_friends_panel),
+        panels && app.right_panel_open(),
         ctx.input(|input| input.viewport().monitor_size.map(|size| size.x)),
     )
     .round();

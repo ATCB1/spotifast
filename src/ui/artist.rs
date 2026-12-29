@@ -789,6 +789,18 @@ fn artist_hero(app: &mut App, ui: &mut egui::Ui, artist: &Artist, preview: Optio
     );
 }
 
+pub(super) fn monthly_listeners_label(locale: Locale, listeners: u64) -> String {
+    ngettext(
+        locale,
+        // Translators: {count} is the number of people who listened
+        // to an artist in the last 28 days, as Spotify counts them.
+        "{count} monthly listener",
+        "{count} monthly listeners",
+        u32::try_from(listeners).unwrap_or(u32::MAX),
+    )
+    .replace("{count}", &util::format_count(listeners))
+}
+
 /// Monthly listeners, which Spotify's playback session reads with the
 /// popular songs' play counts, then followers and genres.
 fn artist_byline(
@@ -798,18 +810,7 @@ fn artist_byline(
 ) -> Vec<(String, Option<Page>)> {
     let mut byline = Vec::new();
     if let Some(listeners) = monthly_listeners {
-        byline.push((
-            ngettext(
-                locale,
-                // Translators: {count} is the number of people who listened
-                // to an artist in the last 28 days, as Spotify counts them.
-                "{count} monthly listener",
-                "{count} monthly listeners",
-                u32::try_from(listeners).unwrap_or(u32::MAX),
-            )
-            .replace("{count}", &util::format_count(listeners)),
-            None,
-        ));
+        byline.push((monthly_listeners_label(locale, listeners), None));
     }
     if let Some(followers) = &artist.followers {
         byline.push((

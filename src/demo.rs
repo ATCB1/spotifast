@@ -890,6 +890,33 @@ fn sample_lyrics() -> crate::lyrics::Lyrics {
     }
 }
 
+/// What Spotify would say of the playing song's artist.
+fn know_the_playing_artist(app: &mut App) {
+    let artist = app
+        .now_playing()
+        .and_then(|now| now.artists.into_iter().next())
+        .and_then(|artist| artist.id);
+    let Some(id) = artist else {
+        return;
+    };
+    let uri = format!("spotify:artist:{id}");
+    app.artist_abouts.insert(
+        uri.clone(),
+        crate::session_reads::ArtistAbout {
+            image_url: crate::api::models::pick_image(&image(100), 640).map(str::to_owned),
+            biography: Some(
+                "Two brothers from a town with one record shop, who learned to play by \
+                 slowing its tapes down. Their songs are mostly about roads, and were \
+                 mostly written on them: four albums in a van with a borrowed sampler, \
+                 a radio that only caught one station, and a map with the coast torn off. \
+                 They still record at night, with the windows open."
+                    .into(),
+            ),
+        },
+    );
+    app.play_counts.insert(uri, 8_123_456);
+}
+
 /// Invented friends for `--demo-show friends`: one listening now, long
 /// titles in two scripts, and each kind of place a song plays from.
 #[cfg(feature = "demo")]
@@ -1370,7 +1397,6 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             | "library-grid-narrow"
             | "library-grid-wide" => {
                 app.settings.sidebar_grid = surface.starts_with("library-grid");
-                app.settings.art_expanded = false;
                 app.settings.sidebar_width = if surface.ends_with("-narrow") {
                     230.0
                 } else if surface.ends_with("-wide") {
@@ -1939,7 +1965,13 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.settings.eq_preamp_db = -3.0;
                 app.settings.eq_bands_db = bands_db;
             }
-            "art" => app.settings.art_expanded = true,
+            // The playing song's cover, words and artist in the right panel.
+            "now-playing" => {
+                app.show_now_playing_panel = true;
+                app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+                app.lyrics_uri = app.now_playing().map(|now| now.uri);
+                know_the_playing_artist(app);
+            }
             "folders" => {
                 use crate::player::RootlistEntry;
                 let uri = |index: usize| format!("spotify:playlist:pl{index}");
@@ -2488,6 +2520,64 @@ mod tests {
             .expect("screen-reader tree")
     }
 
+    /// The player bar's cover opens the song large in the right panel, with
+    /// its words and artist under it, and closes it again. It no longer
+    /// opens the album; the large cover does.
+    #[test]
+    fn the_player_bars_cover_opens_the_song_in_the_right_panel() {
+        use egui::accesskit::{Action as AccessibleAction, Role};
+        let (ctx, mut app) = accessible_app("now-playing-panel");
+        apply_flags(&mut app, None, Some("now-playing"));
+        app.show_now_playing_panel = false;
+        let now = app.now_playing().unwrap();
+        let labelled = |tree: &egui::accesskit::TreeUpdate, words: &str| {
+            tree.nodes.iter().any(|(_, node)| {
+                [node.label(), node.value()]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.contains(words))
+            })
+        };
+        accessible_frame(&ctx, &mut app, vec![]);
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        assert!(!labelled(&tree, "monthly listeners"));
+        let page = app.page().clone();
+        let cover = ctx
+            .read_response(egui::Id::unique("now-playing-cover"))
+            .expect("the player bar's cover")
+            .rect
+            .center();
+        let click = |app: &mut App| {
+            // Press and release on frames of their own, as a hand does.
+            for event in pointer_click(cover, egui::PointerButton::Primary) {
+                accessible_frame(&ctx, app, vec![event]);
+            }
+            accessible_frame(&ctx, app, vec![]);
+            accessible_frame_height(&ctx, app, vec![], 1600.0)
+        };
+        let tree = click(&mut app);
+        assert!(app.show_now_playing_panel);
+        assert_eq!(*app.page(), page, "the page stays where it was");
+        for words in [
+            "Lyrics",
+            "8,123,456 monthly listeners",
+            "Two brothers from a town",
+        ] {
+            assert!(labelled(&tree, words), "{words}");
+        }
+        let large = accessible_node(&tree, &now.album_name, Role::Button);
+        accessible_frame_height(
+            &ctx,
+            &mut app,
+            vec![accessible_action(large, AccessibleAction::Click, None)],
+            1600.0,
+        );
+        assert_eq!(*app.page(), Page::Album(now.album_id.unwrap()));
+        click(&mut app);
+        assert!(!app.show_now_playing_panel);
+        app.backend.shutdown();
+    }
+
     #[test]
     fn artist_upcoming_card_opens_countdown_without_saving_or_playing() {
         let (ctx, mut app) = accessible_app("artist-upcoming");
@@ -2836,7 +2926,6 @@ mod tests {
     fn by_you_sidebar_filter_can_be_toggled_and_survives_shelf_switches() {
         use egui::accesskit::{Action as AccessibleAction, Role};
         let (ctx, mut app) = accessible_app("by-you");
-        app.settings.art_expanded = false;
         accessible_frame(&ctx, &mut app, vec![]);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
         accessible_node(&tree, "Discover Weekly", Role::Button);
@@ -4041,136 +4130,6 @@ mod tests {
         // A menu item spans its menu, so its width is the menu's.
         let (x0, x1, _, _) = button(&tree, "Play");
         assert!(x1 - x0 <= 300.0, "the menu is {} points wide", x1 - x0);
-        app.backend.shutdown();
-    }
-
-    #[test]
-    fn library_grid_ignores_song_and_card_drops_behind_expanded_art() {
-        use egui::accesskit::Role;
-        let (ctx, mut app) = accessible_app("library-grid-art-drops");
-        app.settings.sidebar_grid = true;
-        app.settings.art_expanded = true;
-        assert!(app.now_playing().unwrap().art_url.is_some());
-        let frame = |ctx: &egui::Context, app: &mut App, events| {
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1280.0, 800.0),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ui| crate::ui::sidebar::show(app, ui),
-            );
-            output.textures_delta.clear();
-            output
-                .platform_output
-                .accesskit_update
-                .expect("sidebar tree")
-        };
-        let tree = frame(&ctx, &mut app, vec![]);
-        let art = ctx
-            .read_response(egui::Id::unique("sidebar-art"))
-            .expect("expanded artwork")
-            .rect;
-        let playlists = app.library.playlists.get().expect("demo playlists");
-        // Pick an editable card actually covered by the artwork, regardless
-        // of platform font metrics and title-bar height.
-        let pos = tree
-            .nodes
-            .iter()
-            .find_map(|(_, node)| {
-                let label = node.label()?;
-                if node.role() != Role::Button
-                    || !playlists
-                        .iter()
-                        .any(|playlist| playlist.name == label && app.can_edit_playlist(playlist))
-                {
-                    return None;
-                }
-                let bounds = node.bounds()?;
-                let card = egui::Rect::from_min_max(
-                    egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
-                    egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
-                );
-                let overlap = card.intersect(art);
-                (overlap.width() > 16.0 && overlap.height() > 16.0).then(|| overlap.center())
-            })
-            .expect("an editable card behind the artwork");
-        // A visible card, for the control drop that must still land.
-        let visible = tree
-            .nodes
-            .iter()
-            .find_map(|(_, node)| {
-                let bounds = (node.role() == Role::Button && node.label() == Some("Liked Songs"))
-                    .then(|| node.bounds())
-                    .flatten()?;
-                Some(egui::pos2(bounds.x0 as f32 + 24.0, bounds.y0 as f32 + 24.0))
-            })
-            .expect("Liked Songs card");
-        assert!(!art.contains(visible));
-        let release = |app: &mut App, pos| {
-            frame(&ctx, app, vec![egui::Event::PointerMoved(pos)]);
-            frame(
-                &ctx,
-                app,
-                vec![egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-            );
-        };
-        app.actions.clear();
-        let song = PlayableItem::Track(Track {
-            uri: "spotify:track:art-drop".into(),
-            name: "Art drop".into(),
-            ..Default::default()
-        });
-        egui::DragAndDrop::set_payload(
-            &ctx,
-            DragTrack {
-                title: "Art drop".into(),
-                image: None,
-                items: vec![song],
-                from: None,
-                source_playlist: None,
-                from_queue: false,
-            },
-        );
-        release(&mut app, pos);
-        assert!(!app.actions.iter().any(|action| matches!(
-            action,
-            Action::AddToPlaylist { .. } | Action::SetSavedMany { .. }
-        )));
-        egui::DragAndDrop::clear_payload(&ctx);
-
-        let drag_card = || {
-            egui::DragAndDrop::set_payload(
-                &ctx,
-                DragEntry {
-                    uri: "spotify:playlist:pl1".into(),
-                    title: "Late night focus".into(),
-                    image: None,
-                },
-            );
-        };
-        let rearranged = |app: &App| {
-            app.actions
-                .iter()
-                .any(|action| matches!(action, Action::ArrangeLibrary { .. }))
-        };
-        drag_card();
-        release(&mut app, pos);
-        assert!(!rearranged(&app), "a card dropped on the artwork moved");
-        egui::DragAndDrop::clear_payload(&ctx);
-
-        drag_card();
-        release(&mut app, visible);
-        assert!(rearranged(&app), "a card dropped on a visible card stayed");
-        egui::DragAndDrop::clear_payload(&ctx);
         app.backend.shutdown();
     }
 

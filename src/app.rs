@@ -1031,6 +1031,8 @@ pub struct App {
     /// Friend activity takes the right panel's place, so at most one of the
     /// Queue, Lyrics and Friend activity is open.
     pub show_friends_panel: bool,
+    /// The playing song's cover, words and artist, also in that place.
+    pub show_now_playing_panel: bool,
     /// What friends last played. A refresh keeps the last answer on screen.
     pub friends: Loadable<Vec<crate::session_reads::FriendActivity>>,
     friends_in_flight: bool,
@@ -1253,6 +1255,8 @@ pub struct App {
     artist_metadata_reads: HashMap<String, ArtistMetadataRead>,
     /// Upcoming releases read with artist play counts, kept only for this account.
     pub artist_prereleases: HashMap<String, crate::prerelease::UpcomingRelease>,
+    /// Artists' pictures and biographies from the same reads, by artist URI.
+    pub artist_abouts: HashMap<String, crate::session_reads::ArtistAbout>,
     play_count_generation: u64,
     /// User ids resolved to avatar picture urls, asked for alongside the
     /// names; `None` while unknown or when Spotify gives no picture.
@@ -1865,6 +1869,7 @@ impl App {
             show_queue_panel: session.queue_open.unwrap_or(false),
             show_lyrics_panel: false,
             show_friends_panel: false,
+            show_now_playing_panel: false,
             friends: Loadable::NotLoaded,
             friends_in_flight: false,
             friends_fetched_at: None,
@@ -1976,6 +1981,7 @@ impl App {
             album_unplayable: HashSet::new(),
             play_count_reads: HashMap::new(),
             artist_prereleases: HashMap::new(),
+            artist_abouts: HashMap::new(),
             artist_metadata_reads: HashMap::new(),
             play_count_generation: 0,
             user_names_revision: 0,
@@ -4356,7 +4362,10 @@ impl App {
                         }
                         if matches!(self.lyrics, Loadable::Loaded(None) | Loadable::Failed(_)) {
                             self.lyrics = Loadable::NotLoaded;
-                            if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+                            if self.show_lyrics_panel
+                                || self.show_now_playing_panel
+                                || self.lyrics_fullscreen.is_some()
+                            {
                                 self.request_lyrics();
                             }
                         }
@@ -4712,6 +4721,7 @@ impl App {
         self.prerelease_request = None;
         self.artist_pages.clear();
         self.artist_prereleases.clear();
+        self.artist_abouts.clear();
         self.artist_metadata_reads.clear();
         self.play_counts.clear();
         self.album_unplayable.clear();
@@ -5382,6 +5392,9 @@ impl App {
             // queue column is open; a track change must refresh them.
             self.request_lyrics();
         }
+        if self.show_now_playing_panel {
+            self.refresh_now_playing_panel();
+        }
     }
 
     /// Asks what friends last played, unless an answer is on the way. The
@@ -5447,6 +5460,27 @@ impl App {
 
     /// Asks for the playing track's lyrics unless they are here or on the
     /// way. Podcasts have no lyrics to ask for.
+    /// Whether one of the panels right of the page is open.
+    pub fn right_panel_open(&self) -> bool {
+        self.show_queue_panel
+            || self.show_lyrics_panel
+            || self.show_friends_panel
+            || self.show_now_playing_panel
+    }
+
+    /// Asks for the playing song's words, and whether its artist is
+    /// followed. The panel itself asks for the artist's overview.
+    fn refresh_now_playing_panel(&mut self) {
+        self.request_lyrics();
+        let artist = self
+            .now_playing()
+            .and_then(|now| now.artists.into_iter().next())
+            .and_then(|artist| artist.id);
+        if let Some(id) = artist {
+            self.request_contains(vec![format!("spotify:artist:{id}")]);
+        }
+    }
+
     pub fn request_lyrics(&mut self) {
         let Some(now) = self.now_playing() else {
             return;
@@ -9349,6 +9383,9 @@ impl App {
                     has_counts: songs,
                 },
             );
+            if let Some(about) = &data.about {
+                self.artist_abouts.insert(uri.clone(), about.clone());
+            }
             if let Some(upcoming) = &data.upcoming {
                 self.artist_prereleases
                     .insert(uri.clone(), upcoming.clone());
@@ -15797,6 +15834,7 @@ impl App {
                 | Action::SignOut
                 | Action::ToggleWinampWindow
                 | Action::ToggleFriendsPanel
+                | Action::ToggleNowPlayingPanel
         ) {
             // ToggleQueuePanel is deliberately absent: in lyrics fullscreen
             // it flips the queue column instead of leaving the view.
@@ -16757,6 +16795,7 @@ impl App {
             Action::SignOut => {
                 self.backend.send(Command::SignOut);
                 self.show_friends_panel = false;
+                self.show_now_playing_panel = false;
                 self.history = vec![Page::Home];
                 self.history_index = 0;
             }
@@ -16769,6 +16808,7 @@ impl App {
                 if self.show_queue_panel {
                     self.show_lyrics_panel = false;
                     self.show_friends_panel = false;
+                    self.show_now_playing_panel = false;
                     self.refresh_queue(true);
                 }
             }
@@ -16778,6 +16818,7 @@ impl App {
                 if self.show_lyrics_panel {
                     self.show_queue_panel = false;
                     self.show_friends_panel = false;
+                    self.show_now_playing_panel = false;
                     self.lyrics_following = true;
                     self.lyrics_line_shown = None;
                     self.request_lyrics();
@@ -16788,7 +16829,17 @@ impl App {
                 if self.show_friends_panel {
                     self.show_queue_panel = false;
                     self.show_lyrics_panel = false;
+                    self.show_now_playing_panel = false;
                     self.refresh_friends();
+                }
+            }
+            Action::ToggleNowPlayingPanel => {
+                self.show_now_playing_panel = !self.show_now_playing_panel;
+                if self.show_now_playing_panel {
+                    self.show_queue_panel = false;
+                    self.show_lyrics_panel = false;
+                    self.show_friends_panel = false;
+                    self.refresh_now_playing_panel();
                 }
             }
             Action::SetLyricsFullscreen(fullscreen) => {
@@ -16817,6 +16868,7 @@ impl App {
                         self.show_lyrics_panel = true;
                     }
                     self.show_friends_panel = false;
+                    self.show_now_playing_panel = false;
                     self.lyrics_following = true;
                     self.lyrics_line_shown = None;
                     self.request_lyrics();
@@ -33132,6 +33184,39 @@ mod tests {
         assert!(app.show_friends_panel && !app.show_lyrics_panel);
         app.apply(Action::ToggleFriendsPanel, &ctx);
         assert!(!app.show_friends_panel && !app.show_queue_panel && !app.show_lyrics_panel);
+        app.backend.shutdown();
+    }
+
+    /// The Now playing panel takes the same place: only one panel is ever
+    /// open on the right, whichever was opened last.
+    #[test]
+    fn the_now_playing_panel_swaps_places_with_the_others() {
+        let ctx = egui::Context::default();
+        let mut app = test_app("now-playing-panel-swap");
+        let open = |app: &App| {
+            [
+                app.show_queue_panel,
+                app.show_lyrics_panel,
+                app.show_friends_panel,
+                app.show_now_playing_panel,
+            ]
+        };
+        let now_playing = [false, false, false, true];
+        for (other, at) in [
+            (Action::ToggleQueuePanel, 0),
+            (Action::ToggleLyricsPanel, 1),
+            (Action::ToggleFriendsPanel, 2),
+        ] {
+            app.apply(Action::ToggleNowPlayingPanel, &ctx);
+            assert_eq!(open(&app), now_playing);
+            assert!(app.right_panel_open());
+            app.apply(other.clone(), &ctx);
+            assert_eq!(open(&app), std::array::from_fn(|index| index == at));
+            app.apply(Action::ToggleNowPlayingPanel, &ctx);
+            assert_eq!(open(&app), now_playing);
+            app.apply(Action::ToggleNowPlayingPanel, &ctx);
+            assert!(!app.right_panel_open());
+        }
         app.backend.shutdown();
     }
 

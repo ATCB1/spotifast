@@ -559,14 +559,12 @@ fn permute<T>(entries: &mut [T], order: &[usize]) {
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let expanded_art = has_expanded_art(app);
-    let floating_art = app.settings.sidebar_grid && expanded_art;
     // The traffic lights float over the top-left of the sidebar now, so the
     // first nav row has to start below them.
     let top = 12
         + theme::titlebar_inset(ui.ctx()) as i8
         + super::linux_left_controls_inset(ui.ctx()) as i8;
-    let beside = if app.show_queue_panel || app.show_lyrics_panel || app.show_friends_panel {
+    let beside = if app.right_panel_open() {
         theme::SIDE_PANEL_MIN_WIDTH
     } else {
         0.0
@@ -587,20 +585,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             left: 12,
             right: 8,
             top,
-            bottom: if expanded_art { 0 } else { 8 },
+            bottom: 8,
         }));
     let response = panel.show(ui, |ui| {
-        let art_rect = expanded_art.then(|| expanded_art_rect(ui));
-        if let Some(rect) = art_rect.filter(|_| !floating_art) {
-            reserve_expanded_art(ui, rect);
-        }
-        contents(app, ui, art_rect.filter(|_| floating_art));
-        if let Some(rect) = art_rect {
-            if floating_art {
-                paint_grid_art_mask(app, ui, rect);
-            }
-            paint_expanded_art(app, ui, rect);
-        }
+        contents(app, ui);
     });
     let width = response.response.rect.width();
     if (width - app.settings.sidebar_width).abs() > 1.0
@@ -608,125 +596,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     {
         app.settings.sidebar_width = width;
         app.actions.push(Action::SettingsChanged);
-    }
-}
-
-fn expanded_art_rect(ui: &egui::Ui) -> Rect {
-    let side = expanded_art_side(ui);
-    Rect::from_min_size(
-        pos2(
-            ui.max_rect().left(),
-            ui.max_rect().bottom() - EXPANDED_ART_GAP - side,
-        ),
-        Vec2::splat(side),
-    )
-}
-
-fn reserve_expanded_art(ui: &mut egui::Ui, rect: Rect) {
-    egui::Panel::bottom("sidebar-art-space")
-        .exact_size(rect.height() + EXPANDED_ART_GAP)
-        .resizable(false)
-        .show_separator_line(false)
-        .frame(Frame::new())
-        .show(ui, |_| {});
-}
-
-/// In grid mode content continues behind the shared fixed artwork.
-fn paint_grid_art_mask(app: &App, ui: &egui::Ui, rect: Rect) {
-    let bottom_fade_rect = Rect::from_min_max(
-        pos2(ui.max_rect().left(), rect.bottom() - 64.0),
-        pos2(ui.max_rect().right(), rect.bottom()),
-    );
-    super::widgets::paint_vertical_gradient(
-        ui,
-        bottom_fade_rect,
-        egui::Color32::TRANSPARENT,
-        app.palette.panel,
-    );
-    ui.painter().rect_filled(
-        Rect::from_min_max(
-            pos2(ui.max_rect().left(), rect.bottom()),
-            ui.max_rect().right_bottom(),
-        ),
-        0.0,
-        app.palette.panel,
-    );
-}
-
-fn has_expanded_art(app: &App) -> bool {
-    app.settings.art_expanded
-        && app
-            .now_playing()
-            .is_some_and(|now| now.art_url.is_some() || now.art_small.is_some())
-}
-
-fn expanded_art_side(ui: &egui::Ui) -> f32 {
-    ui.max_rect()
-        .width()
-        .min(ui.max_rect().height() * 0.45)
-        .max(80.0)
-}
-
-fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
-    let Some(now) = app.now_playing() else {
-        return;
-    };
-    let Some(url) = now.art_url.clone().or_else(|| now.art_small.clone()) else {
-        return;
-    };
-    let album_id = now.album_id.clone();
-    let show_id = now.show_id.clone();
-    let palette = app.palette;
-    ui.painter().add(
-        egui::epaint::Shadow {
-            offset: [0, 0],
-            blur: 28,
-            spread: 0,
-            color: egui::Color32::from_black_alpha(if palette.dark { 120 } else { 40 }),
-        }
-        .as_shape(rect, egui::CornerRadius::same(8)),
-    );
-    super::widgets::playing_cover(
-        ui,
-        &palette,
-        app.backend.art(),
-        "sidebar-art",
-        Some(&url),
-        rect,
-        8.0,
-    );
-    let art = ui.interact(rect, egui::Id::unique("sidebar-art"), Sense::click());
-    let chevron_rect = Rect::from_center_size(
-        pos2(rect.right() - 16.0, rect.top() + 16.0),
-        Vec2::splat(20.0),
-    );
-    let over_chevron = ui.rect_contains_pointer(chevron_rect);
-    if art.hovered() || over_chevron {
-        let chevron = ui.interact(
-            chevron_rect,
-            egui::Id::unique("sidebar-art-collapse"),
-            Sense::click(),
-        );
-        ui.painter().circle_filled(
-            chevron_rect.center(),
-            10.0,
-            palette.panel.gamma_multiply(0.9),
-        );
-        Icon::ChevronDown.image(palette.text, 14.0).paint_at(
-            ui,
-            Rect::from_center_size(chevron_rect.center(), Vec2::splat(14.0)),
-        );
-        if chevron.clicked() {
-            app.settings.art_expanded = false;
-            app.actions.push(Action::SettingsChanged);
-        }
-    }
-    if art.clicked() && !over_chevron {
-        if let Some(id) = album_id {
-            app.actions.push(Action::Open(Page::Album(id)));
-        } else if let Some(id) = show_id {
-            app.actions.push(Action::Open(Page::Show(id)));
-        }
     }
 }
 
@@ -1051,7 +920,7 @@ fn nav_row(
 
 /// Draw Library navigation, shelf controls, search, and the visible rows.
 /// Playlist ownership and text filters are applied before ordering and pin placement.
-fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
+fn contents(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let page = app.page().clone();
     let locale = app.locale;
@@ -1430,19 +1299,10 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
                 );
             }
             if app.settings.sidebar_grid {
-                library_grid(
-                    app,
-                    ui,
-                    &entries,
-                    filter,
-                    custom_order,
-                    pinned_rows,
-                    grid_art,
-                );
+                library_grid(app, ui, &entries, filter, custom_order, pinned_rows);
                 if let Some(page) = more_page {
                     super::widgets::load_more_when_near_end(ui, app, page, true);
                 }
-                ui.add_space(grid_art.map_or(0.0, |rect| ui.max_rect().bottom() - rect.top()));
                 return;
             }
 
@@ -1741,7 +1601,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     );
 }
 
-const EXPANDED_ART_GAP: f32 = 10.0;
 const LIBRARY_ITEM_PADDING: f32 = 8.0;
 /// The cover of a list row.
 const ROW_ART: f32 = 44.0;
@@ -1813,7 +1672,6 @@ fn library_grid(
     filter: Filter,
     custom_order: bool,
     pinned_rows: usize,
-    grid_art: Option<Rect>,
 ) {
     if entries.is_empty() {
         return;
@@ -1825,11 +1683,10 @@ fn library_grid(
     let current_page = app.page().clone();
     let layout = grid_layout(ui.available_width());
     let origin = ui.cursor().min;
-    let pointer = ui.ctx().pointer_latest_pos().filter(|pos| {
-        ui.clip_rect().contains(*pos)
-            && ui.rect_contains_pointer(ui.clip_rect())
-            && !grid_art.is_some_and(|art| art.contains(*pos))
-    });
+    let pointer = ui
+        .ctx()
+        .pointer_latest_pos()
+        .filter(|pos| ui.clip_rect().contains(*pos) && ui.rect_contains_pointer(ui.clip_rect()));
     let dragging_addition = dragging_playlist_add(ui.ctx());
     let reordering = egui::DragAndDrop::has_payload_of_type::<DragEntry>(ui.ctx());
     let reorder_slot = reordering
