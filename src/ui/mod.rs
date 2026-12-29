@@ -99,6 +99,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
     }
     player_bar::show(app, ui);
+    // egui shades the rows at a list's edge, which dims their words; the
+    // side panels end at a clean edge, as the page does.
+    ui.spacing_mut().scroll.fade.strength = 0.0;
     if app.lyrics_fullscreen.is_some() {
         lyrics::fullscreen(app, ui);
     } else {
@@ -371,7 +374,13 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
             // Countdown pages own their hero gradient. The generic artwork wash
             // otherwise leaves an unrelated color band behind the search bar.
             if !countdown && let Some((top, bottom)) = header_wash(&palette, overview, tint) {
-                widgets::paint_vertical_gradient(ui, header_rect(rect, scrolled), top, bottom);
+                // The colour holds behind the title and fades below it, so
+                // the title never sits where the wash has gone dark.
+                let wash = header_rect(rect, scrolled);
+                let (held, fading) = wash.split_top_bottom_at_y(wash.top() + WASH_HELD);
+                let below_title = top.lerp_to_gamma(bottom, WASH_SPENT);
+                widgets::paint_vertical_gradient(ui, held, top, below_title);
+                widgets::paint_vertical_gradient(ui, fading, below_title, bottom);
             }
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             // egui fades a scrolled page's edge into the panel's plain
@@ -616,12 +625,18 @@ fn header_wash(
     (palette.tint.a() > 0).then_some((palette.tint, Color32::TRANSPARENT))
 }
 
+/// How far down a page its header's wash reaches, how far it holds most of
+/// its colour, and how much of it is gone by then.
+const WASH_HEIGHT: f32 = 440.0;
+const WASH_HELD: f32 = 250.0;
+const WASH_SPENT: f32 = 0.3;
+
 /// Where the header's wash is painted: the top of the panel, moved up by
 /// how far the page has scrolled, so it leaves with the hero.
 fn header_rect(panel: Rect, scrolled: f32) -> Rect {
     Rect::from_min_size(
         panel.min - vec2(0.0, scrolled.max(0.0)),
-        vec2(panel.width(), 340.0),
+        vec2(panel.width(), WASH_HEIGHT),
     )
 }
 
@@ -983,9 +998,12 @@ mod tests {
         assert_eq!(header_rect(panel, 0.0).min, panel.min);
         assert_eq!(header_rect(panel, 0.0).width(), 800.0);
         assert_eq!(header_rect(panel, 120.0).min.y, panel.min.y - 120.0);
-        assert_eq!(header_rect(panel, 120.0).max.y, panel.min.y + 220.0);
+        assert_eq!(
+            header_rect(panel, 120.0).max.y,
+            panel.min.y + WASH_HEIGHT - 120.0
+        );
         assert!(
-            header_rect(panel, 400.0).max.y < panel.min.y,
+            header_rect(panel, WASH_HEIGHT + 1.0).max.y < panel.min.y,
             "gone once scrolled past"
         );
         assert_eq!(
