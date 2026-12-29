@@ -14,6 +14,10 @@ OpenGL as a fallback when Metal cannot open the window. In **System Settings
 → Displays**, choose **ProMotion** to let the built-in display use its full
 refresh rate.
 
+On macOS Spotifast also evens out trackpad and wheel steps over the frames, so
+a page moves the same distance in each. **System Settings → Accessibility →
+Motion → Reduce motion** turns that off.
+
 ## Spotify refused the audio key {#audio-key}
 
 You may see this banner when you press play, or as a playlist moves on to

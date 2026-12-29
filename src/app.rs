@@ -1224,6 +1224,8 @@ pub struct App {
     /// Wheel step, Linux touchpad scale and glide, and the axis a gesture
     /// holds, for the window on screen.
     scrolling: fastframe_scroll::Scrolling,
+    /// Evens the scrolling out over the frames, on macOS.
+    scroll_pacing: crate::scroll_pacing::ScrollPacing,
     autoscroll: crate::autoscroll::Autoscroll,
     /// How each table is sorted, per page, for as long as the app runs.
     /// The rows picked out in a track table, and the page they belong to.
@@ -1961,6 +1963,7 @@ impl App {
             playlist_busy: false,
             quit_requested: false,
             scrolling: fastframe_scroll::Scrolling::default(),
+            scroll_pacing: crate::scroll_pacing::ScrollPacing::default(),
             autoscroll: crate::autoscroll::Autoscroll::default(),
             selection: None,
             table_sorts: session
@@ -17867,6 +17870,7 @@ impl App {
     pub fn background_frame(&mut self, ctx: &egui::Context) {
         if self.autoscroll.cancel_if_unfocused(ctx) {
             self.scrolling.stop();
+            self.scroll_pacing.stop();
         }
         self.handle_control_commands();
         self.quit_when_asked(crate::terminate::requested());
@@ -18406,9 +18410,11 @@ impl App {
         self.autoscroll.begin(ctx, autoscroll_on);
         if self.autoscroll.active() {
             self.scrolling.stop();
+            self.scroll_pacing.stop();
             ctx.input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
         } else {
             self.scrolling.apply(ctx);
+            self.scroll_pacing.apply(ctx, self.motion.reduced());
         }
         if self.lyrics_fullscreen_restoring.is_some()
             && self.lyrics_fullscreen_restoring == ctx.input(|input| input.viewport().fullscreen)
