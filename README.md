@@ -19,6 +19,47 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-1ed760" alt="MIT license"></a>
 </p>
 
+## What this fork changes
+
+This is [ATCB1](https://github.com/ATCB1)'s copy of
+[crmne/spotifast](https://github.com/crmne/spotifast), based on 0.19.0. The
+changes were made for macOS, on a 120 Hz screen, and tried only there.
+Everything below this section is the original README.
+
+**Smoother scrolling on macOS**
+
+- The window draws with Metal instead of OpenGL, which it keeps as the
+  fallback. OpenGL was late for about a third of the frames on a 120 Hz
+  screen. This is the original project's own unmerged work, from
+  [crmne/spotifast#1244](https://github.com/crmne/spotifast/pull/1244).
+- Trackpad and mouse wheel steps are spread evenly over the frames
+  ([`src/scroll_pacing.rs`](src/scroll_pacing.rs)). They arrive out of step
+  with the screen, so pages used to judder even at a full 120 frames a
+  second. The page trails the fingers by about two frames in return.
+  **Reduce motion** in macOS turns this off.
+
+**The album cover opens on the right**
+
+- Clicking the cover in the player bar opens a **Now playing** panel in the
+  right sidebar ([`src/ui/now_playing.rs`](src/ui/now_playing.rs)): the large
+  cover, the lyrics following the song, and the artist's picture, monthly
+  listeners and biography. Before, that click opened the album; the song's
+  title and the large cover still do.
+- The cover no longer expands at the bottom of the left sidebar. Its arrow
+  and the `art_expanded` setting are gone.
+
+**No gradients over text**
+
+- The album colour at the top of a page reaches further down and holds behind
+  the title, so the title no longer sits where it has faded to black.
+- Lists in the side panels no longer fade out at their edges, which dimmed the
+  first and last rows.
+
+Nothing else differs from the original. These builds are not signed by its
+developer, and official updates do not include these changes.
+
+## About Spotifast
+
 Spotifast is a Spotify client written in Rust with
 [egui](https://www.egui.rs) and [fastframe](https://fastframe.dev), the
 framework behind a family of native desktop apps. It plays music through
