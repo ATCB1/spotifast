@@ -2527,8 +2527,9 @@ mod tests {
     fn the_player_bars_cover_opens_the_song_in_the_right_panel() {
         use egui::accesskit::{Action as AccessibleAction, Role};
         let (ctx, mut app) = accessible_app("now-playing-panel");
-        apply_flags(&mut app, None, Some("now-playing"));
-        app.show_now_playing_panel = false;
+        app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
+        app.lyrics_uri = app.now_playing().map(|now| now.uri);
+        know_the_playing_artist(&mut app);
         let now = app.now_playing().unwrap();
         let labelled = |tree: &egui::accesskit::TreeUpdate, words: &str| {
             tree.nodes.iter().any(|(_, node)| {
