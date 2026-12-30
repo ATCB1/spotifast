@@ -62,11 +62,28 @@ Everything below this section is the original README.
   opens on the saved playback sign-in, so music and playlists work, and a
   banner says when Spotify will answer the rest.
 - It waits for as long as Spotify asks before trying a refused request again.
-- If Spotify refuses the device list, the built-in player stands in for
-  Soloist until the list is back.
+- Soloist keeps working unless Spotify also refuses the device list. Then the
+  built-in player stands in until the list is back, on accounts Spotify lets
+  it play for: many newer ones only play through Soloist.
 - It asks for less. Looking for a Soloist that Spotify has not listed slows
   to once a minute instead of every 12 seconds, and so does reading an open
   queue, from every 20, while playback on this computer is set up.
+
+**No visualizers, and no capture of the sound**
+
+- MilkDrop is left out of the build, and the moving spectrum and waveform
+  behind the player bar are gone.
+- Soloist plays by itself instead of being captured and played again. Apps
+  that set the volume or equalizer of other apps, such as FineTune, used to
+  capture it too and play it a second time at full volume. Spotifast's own
+  equalizer does not apply to Soloist in return.
+
+**Smaller things**
+
+- The Lyrics panel shows the cover, blurred, behind the words, as the full
+  screen view does.
+- macOS asks for the keychain about one item after an update, not about each
+  saved sign-in.
 
 Nothing else differs from the original. These builds are not signed by its
 developer, and official updates do not include these changes.

@@ -305,7 +305,10 @@ tokio = { version = "1", features = ["test-util"] }
 winresource = "0.1"
 
 [features]
-default = ["milkdrop", "soloist-native-audio"]
+# This fork leaves out MilkDrop and the capture of Soloist's sound, which only
+# visualizers and the equalizer need. Without the capture Soloist plays at its
+# own volume, so other apps' per-app volume controls work on it too.
+default = []
 # Process-only Soloist audio: Mac EQ and visualizers, Windows visualizers.
 soloist-native-audio = ["dep:cc"]
 # Keep the existing maintainer preview command working.

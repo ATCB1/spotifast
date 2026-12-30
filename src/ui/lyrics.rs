@@ -1,6 +1,6 @@
 //! The words of the playing track, in a side panel that follows the song.
 
-use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, pos2, vec2};
+use egui::{Align, Color32, Frame, Layout, Rect, Sense, UiBuilder, pos2, vec2};
 
 use crate::app::{App, NowPlaying};
 use crate::i18n::{gettext, pgettext};
@@ -358,6 +358,9 @@ fn sung_galley(
     Some(painter.layout_job(job))
 }
 
+/// The room around the side panel's words.
+const PANEL_MARGIN: f32 = 12.0;
+
 pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let fit = super::yielding_panel(
@@ -372,12 +375,15 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         .default_size(app.settings.lyrics_width)
         .size_range(fit.range.clone())
         .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .fill(palette.panel)
-                .inner_margin(Margin::symmetric(12, 12)),
-        );
+        .frame(Frame::new().fill(palette.panel).inner_margin(PANEL_MARGIN));
     let response = panel.show(ui, |ui| {
+        // The blurred cover of the full screen view, to the panel's edges.
+        // Its darkening is made for light words, so a light theme does
+        // without.
+        if palette.dark {
+            let rect = ui.max_rect().expand(PANEL_MARGIN);
+            art_backdrop(app, ui, rect);
+        }
         let window_controls = super::window_controls_reservation(
             ui.ctx(),
             app.show_queue_panel,
@@ -531,10 +537,16 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     let active = lyrics.active_line(now.position_ms);
     let position = lyrics_position(lyrics.synced, active, now.position_ms, now.duration_ms);
     let follow = app.lyrics_following && app.lyrics_line_shown != Some(position);
-    // The line being sung is bold and in the accent colour; every other
-    // line is quiet, regular text, the same before and after it has been
-    // sung. A line takes 220 ms to light up or fade, as in omarchy-lyrics.
-    let quiet = palette.text.gamma_multiply(0.45);
+    // The line being sung is bold and bright; every other line is quiet,
+    // regular text, the same before and after it has been sung. A line takes
+    // 220 ms to light up or fade, as in omarchy-lyrics. Over the blurred
+    // cover white stands out whatever its colours, where an accent may not.
+    let (sung, quiet) = if palette.dark {
+        (palette.text, 0.6)
+    } else {
+        (palette.accent, 0.45)
+    };
+    let quiet = palette.text.gamma_multiply(quiet);
     let mut sung_in_view = false;
     let scroll = crate::autoscroll::show(
         ui,
@@ -564,7 +576,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                     is_active,
                     crate::motion::seconds(ui.ctx(), LIGHT_UP_SECONDS),
                 );
-                let color = blend(quiet, palette.accent, lit);
+                let color = blend(quiet, sung, lit);
                 let font = if lit > 0.5 {
                     theme::bold(LINE_SIZE)
                 } else {
@@ -1020,12 +1032,15 @@ fn preferred_backdrop_art(small: Option<String>, large: Option<String>) -> Optio
 
 /// How bright the brightest of the picture may stay behind the words, so a
 /// white preset reads like the dimmed art does.
+#[cfg(feature = "milkdrop")]
 const BACKDROP_GLOW: f32 = 0.2;
 /// The dimming's limits: even a dark preset's sparks stay this far under the
 /// white of the words, and a bright one is never lost altogether.
+#[cfg(feature = "milkdrop")]
 const BACKDROP_DIM: std::ops::RangeInclusive<f32> = 0.2..=0.32;
 
 /// How much of the picture's brightness to keep, for one this bright.
+#[cfg(feature = "milkdrop")]
 fn backdrop_dim(glow: f32) -> f32 {
     (BACKDROP_GLOW / glow.max(0.01)).clamp(*BACKDROP_DIM.start(), *BACKDROP_DIM.end())
 }
@@ -1134,6 +1149,21 @@ fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     if milkdrop_backdrop(app, ui, rect) {
         return;
     }
+    if !art_backdrop(app, ui, rect) {
+        // Without art the black lies over the bare window.
+        let [top, bottom] = backdrop_layers(None)
+            .1
+            .unwrap_or_default()
+            .map(Color32::from_black_alpha);
+        ui.painter()
+            .with_clip_rect(rect)
+            .add(widgets::vertical_gradient(rect, top, bottom));
+    }
+}
+
+/// The playing cover blurred and dimmed over `rect`. Returns whether there
+/// was one to draw.
+fn art_backdrop(app: &mut App, ui: &egui::Ui, rect: Rect) -> bool {
     let art = app
         .now_playing()
         .and_then(|now| preferred_backdrop_art(now.art_small, now.art_url));
@@ -1145,8 +1175,11 @@ fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     // Art that fills its picture is one layer the size of the window, already
     // as dark as it ends up. The art, a veil and a gradient were three, and
     // every frame draws them all again, whatever small thing moved.
-    let (tint, veil) = backdrop_layers(image.map(|_| app.lyrics_backdrop.is_opaque()));
-    if let (Some((texture, size)), Some(tint)) = (image, tint) {
+    let Some((texture, size)) = image else {
+        return false;
+    };
+    let (tint, veil) = backdrop_layers(Some(app.lyrics_backdrop.is_opaque()));
+    if let Some(tint) = tint {
         let uv = cover_uv(rect.size(), size);
         let tint = tint.map(Color32::from_gray);
         painter.add(shaded_image(texture, rect, uv, tint));
@@ -1155,6 +1188,7 @@ fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         let [top, bottom] = veil.map(Color32::from_black_alpha);
         painter.add(widgets::vertical_gradient(rect, top, bottom));
     }
+    true
 }
 
 /// How much of its light the backdrop keeps at the top of the view and at
@@ -1789,6 +1823,7 @@ mod tests {
 
     /// A white picture ends up as dark as the dimmed art, and full white
     /// words on it above WCAG's 7:1.
+    #[cfg(feature = "milkdrop")]
     #[test]
     fn white_is_dimmed_until_the_words_read_on_it() {
         let dim = super::backdrop_dim(1.0);
@@ -1797,6 +1832,7 @@ mod tests {
         assert!(contrast >= 7.0, "{contrast}");
     }
 
+    #[cfg(feature = "milkdrop")]
     #[test]
     fn a_dark_picture_is_dimmed_less_but_never_left_alone() {
         assert!(super::backdrop_dim(0.1) > super::backdrop_dim(1.0));

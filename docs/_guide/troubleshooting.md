@@ -193,8 +193,9 @@ Until then Spotifast leaves the refused requests alone. If you set up playback
 on this computer, the app still opens, plays music and reads your playlists,
 which use none of the allowance. Search, your library and other devices may
 not answer, and your name may show as your account's ID. If you chose Soloist
-and Spotify refuses the device list, the built-in player plays instead, and
-Soloist takes over again when the list is back. Without playback set up there
+and Spotify refuses the device list as well, the built-in player plays
+instead, if Spotify [lets it play for your account](#audio-key), and Soloist
+takes over again when the list is back. Without playback set up there
 is nothing to open the app on, so the sign-in page shows the time instead.
 
 ## The window stays black {#black-window}
