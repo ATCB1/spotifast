@@ -287,6 +287,23 @@ fn sign_in_column(app: &mut App, ui: &mut egui::Ui, connecting: bool, beside: Op
                 theme::spinner(ui, 18.0, palette.accent);
                 ui.add(egui::Label::new(galley).selectable(false));
             });
+            // With no playback sign-in to open the app on, the check is all
+            // there is to wait for, and it can take hours.
+            if !app.is_connected()
+                && let Some(until) = app.quota_until()
+            {
+                wrapped(
+                    ui,
+                    // Translators: {time} is a time of day, such as 09:30.
+                    gettext(
+                        locale,
+                        "Spotify is limiting your Client ID until about {time}. Spotifast opens by itself then.",
+                    )
+                    .replace("{time}", &super::wait_over(locale, until)),
+                    theme::regular(12.5),
+                    palette.secondary,
+                );
+            }
         }
         status => {
             let problem = match status {

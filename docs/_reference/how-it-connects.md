@@ -168,6 +168,17 @@ filter history and the limiter's eight milliseconds of held audio. This keeps
 a fragment of the previous song out of a replacement's silent intro. Natural
 track transitions and pause/resume retain that history.
 
+When Spotify answers a request with an exhausted quota, that endpoint of that
+app is left alone until the answer's `Retry-After` has passed, 15 minutes if
+it has none and a day at most. Other endpoints are still asked. If the refused
+request is the one that verifies a saved grant (`/me`), the app opens under
+the account the saved playback credential names, and that verification runs
+when the wait is over. If it names another account, Spotifast drops the
+playback session and starts again as that account. A grant just approved in
+the browser is never used before it is verified. While `/me/player/devices` is
+refused, Soloist cannot be found on the account, so the built-in player plays
+until it can.
+
 Since 0.8.0, requests that need a grant still being
 verified wait for it instead of showing "not signed in". Sign-out cancels
 pending requests, and their late results cannot undo a new sign-in. If Spotify
@@ -1039,7 +1050,8 @@ Spotifast downloads it directly from Spotify, stores its personal key in the
 system credential store, and starts one child with a loopback-only WebSocket.
 The device must appear in the signed-in account's Spotify device list before
 local control is enabled. For the first twenty seconds after Soloist signs in,
-Spotifast asks for that list once a second, then every twelve seconds. Basic
+Spotifast asks for that list once a second, then once a minute, or every
+twelve seconds with the devices menu open. Basic
 commands and state use the local API; collection starts keep their offset
 through the existing playback request.
 Library and metadata connections remain available through the existing Web

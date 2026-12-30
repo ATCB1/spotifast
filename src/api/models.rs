@@ -969,6 +969,14 @@ pub struct User {
 }
 
 impl User {
+    /// An account of which only the id is known.
+    pub fn known_by_id(id: &str) -> Self {
+        Self {
+            id: id.into(),
+            ..Self::default()
+        }
+    }
+
     pub fn name(&self) -> &str {
         self.display_name.as_deref().unwrap_or(&self.id)
     }

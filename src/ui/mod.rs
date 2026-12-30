@@ -395,6 +395,8 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                     soloist::banner(app, ui);
                 } else if app.audio_key_banner {
                     audio_key_banner(app, ui);
+                } else if let Some(until) = app.quota_until().filter(|_| !app.quota_banner_closed) {
+                    quota_banner(app, ui, until);
                 } else if app.slow_banner {
                     slow_banner(app, ui);
                 }
@@ -489,6 +491,51 @@ fn slow_banner(app: &mut App, ui: &mut egui::Ui) {
             ),
         ],
         Some(Action::CloseSlowBanner),
+    );
+}
+
+/// When a wait is over, for the local clock. Waits never outlast a day, so
+/// the time alone names it but for tomorrow's.
+pub(super) fn wait_over(locale: crate::i18n::Locale, until: std::time::SystemTime) -> String {
+    use crate::i18n::gettext;
+    let now = jiff::ZonedDateTime::now();
+    let Ok(until) = jiff::Timestamp::try_from(until) else {
+        return String::new();
+    };
+    let until = until.to_zoned_datetime(now.time_zone().clone());
+    let time = until.strftime("%H:%M").to_string();
+    if until.date() == now.date() {
+        time
+    } else {
+        // Translators: {time} is a time of day, such as 09:30.
+        gettext(locale, "{time} tomorrow").replace("{time}", &time)
+    }
+}
+
+/// A strip under the top bar while Spotify refuses requests because the
+/// Client ID's allowance is used up. It goes by itself when that is over.
+fn quota_banner(app: &mut App, ui: &mut egui::Ui, until: std::time::SystemTime) {
+    use crate::i18n::gettext;
+    let locale = app.locale;
+    banner(
+        app,
+        ui,
+        // Translators: {time} is a time of day, such as 09:30.
+        &gettext(
+            locale,
+            "Spotify is limiting your Client ID until about {time}.",
+        )
+        .replace("{time}", &wait_over(locale, until)),
+        &gettext(
+            locale,
+            "You can still play music and open playlists. Search, your library and other devices may not answer until then.",
+        ),
+        false,
+        vec![(
+            gettext(locale, "Why?"),
+            Action::OpenUrl(SLOW_BANNER_GUIDE.into()),
+        )],
+        Some(Action::CloseQuotaBanner),
     );
 }
 

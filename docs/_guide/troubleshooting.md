@@ -181,9 +181,21 @@ Spotify's Development Mode quota is exhausted; try again after the quota resets
 ```
 
 your Client ID has used up the allowance Spotify gives it. Requests with it
-fail until Spotify resets it, so try again later. If you registered several,
-they share one allowance for your account, so another registration doesn't
-help.
+fail until Spotify resets it, which can take most of a day. If you registered
+several, they share one allowance for your account, so another registration
+doesn't help.
+
+A banner says when Spotify will answer again:
+
+> **Spotify is limiting your Client ID until about 09:30.**
+
+Until then Spotifast leaves the refused requests alone. If you set up playback
+on this computer, the app still opens, plays music and reads your playlists,
+which use none of the allowance. Search, your library and other devices may
+not answer, and your name may show as your account's ID. If you chose Soloist
+and Spotify refuses the device list, the built-in player plays instead, and
+Soloist takes over again when the list is back. Without playback set up there
+is nothing to open the app on, so the sign-in page shows the time instead.
 
 ## The window stays black {#black-window}
 

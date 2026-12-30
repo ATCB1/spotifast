@@ -1728,6 +1728,18 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             }
             "personal-app" => app.dialog = Some(Dialog::PersonalAppIntro),
             "slow-banner" => app.slow_banner = true,
+            "quota-banner" => app
+                .backend
+                .activity()
+                .spend_sign_in_quota(std::time::Duration::from_secs(3 * 60 * 60)),
+            // The loading page with no playback sign-in to open the app on.
+            "quota-wait" => {
+                app.auth = AuthStatus::Connecting;
+                app.user = None;
+                app.backend
+                    .activity()
+                    .spend_sign_in_quota(std::time::Duration::from_secs(3 * 60 * 60));
+            }
             "audio-key-banner" => app.audio_key_banner = true,
             "many-devices" => {
                 app.show_devices = true;

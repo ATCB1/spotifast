@@ -907,6 +907,12 @@ pub enum Command {
         attempt: u64,
         error: ApiError,
     },
+    /// Internal: Spotify will not check a sign-in yet, because the app's
+    /// quota is used up. The check waits for as long as Spotify asked.
+    WebCheckDeferred {
+        source: ApiSource,
+        lease: CredentialLease,
+    },
     /// Internal: a Web API browser flow or verification ended (success or not).
     SignInEnded {
         source: ApiSource,
@@ -2188,6 +2194,12 @@ struct Worker {
     /// attempt was in flight. Its result is stale and must not be installed.
     engine_restart_pending: bool,
     signed_in: bool,
+    /// A stored grant whose check Spotify put off, waiting for the stored
+    /// playback sign-in to say whose account it is.
+    check_deferred: Option<ApiSource>,
+    /// The grant that opened the app before its check, on the word of the
+    /// stored playback sign-in.
+    unchecked: Option<ApiSource>,
     /// The plan, once the Web API has answered.
     premium: Option<bool>,
     cancel_signin: Option<watch::Sender<bool>>,
@@ -2339,6 +2351,8 @@ impl Worker {
             search_tasks: Vec::new(),
             engine_restart_pending: false,
             signed_in: false,
+            check_deferred: None,
+            unchecked: None,
             premium: None,
             cancel_signin: None,
             authorizing_source: None,
@@ -2948,7 +2962,7 @@ impl Worker {
                         && self.authorizing_source == Some(source)
                         && self.authorization_attempt == attempt
                     {
-                        self.on_web_signed_in(source, *token);
+                        self.on_web_signed_in(source, *token, false);
                     } else if self.authorization_attempt == attempt {
                         self.finish_authorization(source);
                     }
@@ -3036,6 +3050,12 @@ impl Worker {
                             self.signed_in = false;
                             self.emit(Event::Auth(AuthStatus::SignedOut));
                         }
+                    }
+                }
+                Command::WebCheckDeferred { source, lease } => {
+                    if lease.current() {
+                        self.check_deferred = Some(source);
+                        self.open_unchecked();
                     }
                 }
                 Command::PlaybackAuthEnded { attempt } => {
@@ -3494,6 +3514,7 @@ impl Worker {
         match grant {
             Some(StoredGrant::Playback(grant)) => {
                 self.playback_grant = Some(grant);
+                self.open_unchecked();
                 self.resume_engine();
             }
             Some(StoredGrant::Web(token)) => {
@@ -3509,7 +3530,7 @@ impl Worker {
                         if !self.signed_in {
                             self.emit(Event::Auth(AuthStatus::Connecting));
                         }
-                        self.on_web_signed_in(source, token);
+                        self.on_web_signed_in(source, token, true);
                     } else {
                         // A shared grant cannot be renewed any more, and a
                         // personal app's is renewed by signing in with it, or
@@ -3559,7 +3580,14 @@ impl Worker {
         })
     }
 
-    fn on_web_signed_in(&mut self, source: ApiSource, token: crate::auth::StoredToken) {
+    /// Asks Spotify whose grant this is before anything uses it. `restored`
+    /// is a grant kept from an earlier run rather than one just approved.
+    fn on_web_signed_in(
+        &mut self,
+        source: ApiSource,
+        token: crate::auth::StoredToken,
+        restored: bool,
+    ) {
         let lease = self.credentials.lease(web_slot(source));
         let tokens = WebTokens::new(
             self.http.clone(),
@@ -3596,10 +3624,24 @@ impl Worker {
                     Err(error @ ApiError::SignInExpired { .. }) => break error,
                     Err(error) if error.status().is_some_and(|status| status < 500) => break error,
                     Err(error) => {
-                        log::warn!("Spotify sign-in verification will retry: {error}");
-                        tokio::time::sleep(wait).await;
-                        wait = (wait * 2).min(Duration::from_secs(60));
-                        if !matches!(gateway.state(source), SessionState::Authorizing) {
+                        if matches!(error, ApiError::QuotaExhausted) {
+                            // Hours can pass before Spotify answers, and it
+                            // asks not to be tried again until then.
+                            if restored {
+                                let lease = lease.clone();
+                                let _ = commands.send(Command::WebCheckDeferred { source, lease });
+                            }
+                            while lease.current()
+                                && let Some(until) = client.sign_in_quota_until()
+                            {
+                                tokio::time::sleep(quota_nap(until)).await;
+                            }
+                        } else {
+                            log::warn!("Spotify sign-in verification will retry: {error}");
+                            tokio::time::sleep(wait).await;
+                            wait = (wait * 2).min(Duration::from_secs(60));
+                        }
+                        if !gateway.still_checking(source, &client) {
                             let _ = commands.send(Command::SignInEnded { source, attempt });
                             return;
                         }
@@ -3619,6 +3661,71 @@ impl Worker {
         });
     }
 
+    /// Opens the app on a stored grant Spotify will not check yet. The
+    /// playback sign-in kept beside it was accepted for the same account
+    /// when it was stored, and names that account; it plays music and reads
+    /// playlists without the Web API. The check goes on in the background
+    /// and has the last word (`on_web_verified`). A grant just approved in
+    /// the browser waits instead: the older playback sign-in cannot vouch
+    /// for it.
+    fn open_unchecked(&mut self) {
+        let Some(source) = self.check_deferred else {
+            return;
+        };
+        if self.signed_in || !matches!(self.api.state(source), SessionState::Authorizing) {
+            return;
+        }
+        let Some(account) = self
+            .playback_grant
+            .as_ref()
+            .and_then(|grant| grant.username.clone())
+            .filter(|name| !name.is_empty())
+        else {
+            return;
+        };
+        if self
+            .api
+            .install(source, AccountId::new(account.clone()))
+            .is_err()
+        {
+            return;
+        }
+        log::info!("Opening before Spotify checks the sign-in: the quota is used up");
+        self.check_deferred = None;
+        self.unchecked = Some(source);
+        self.signed_in = true;
+        self.emit(match source {
+            ApiSource::Shared => Event::SharedGrant(true),
+            ApiSource::Personal => Event::WebApp {
+                client_id: self.web_client_id.clone(),
+            },
+        });
+        self.emit(Event::Auth(AuthStatus::Connected {
+            username: account.clone(),
+        }));
+        self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(
+            User::known_by_id(&account),
+        )))));
+        self.on_account_checked(None);
+    }
+
+    /// Takes back what `open_unchecked` assumed, once Spotify says the grant
+    /// is another account's.
+    fn close_unchecked(&mut self, source: ApiSource) {
+        log::warn!("The stored playback sign-in belongs to another account than the Client ID's");
+        self.signed_in = false;
+        self.session.send_modify(|generation| *generation += 1);
+        self.album_type_lookup.reset_session();
+        self.playlist_header_lookup.clear_engine_work();
+        self.engine_busy = false;
+        self.carry_volume();
+        if let Some(engine) = self.engine.take() {
+            engine.shutdown();
+        }
+        self.stop_kept_player();
+        self.api.set_state(source, SessionState::Authorizing);
+    }
+
     fn forget_web_grant(&mut self, source: ApiSource) {
         let slot = web_slot(source);
         if let Err(error) = self.credentials.revoke(slot) {
@@ -3630,6 +3737,7 @@ impl Worker {
     }
 
     fn on_web_verification_failed(&mut self, source: ApiSource, error: ApiError) {
+        self.forget_deferred(source);
         if matches!(error, ApiError::SignInExpired { .. }) {
             // A rejected refresh grant cannot restore a session next time.
             // Forget only this grant and ask for a fresh browser approval.
@@ -3676,8 +3784,20 @@ impl Worker {
         self.emit(Event::Error(message));
     }
 
+    /// Drops the note that `source`'s check was put off.
+    fn forget_deferred(&mut self, source: ApiSource) {
+        self.check_deferred.take_if(|deferred| *deferred == source);
+        self.unchecked.take_if(|open| *open == source);
+    }
+
     fn on_web_verified(&mut self, source: ApiSource, token: crate::auth::StoredToken, user: User) {
-        if !matches!(self.api.state(source), SessionState::Authorizing)
+        let mut unchecked = self.unchecked == Some(source);
+        self.forget_deferred(source);
+        if unchecked && !same_account(&user.id, self.api.state(source).account()) {
+            self.close_unchecked(source);
+            unchecked = false;
+        }
+        if !(unchecked || matches!(self.api.state(source), SessionState::Authorizing))
             || source == ApiSource::Personal
                 && self.web_client_id.as_deref() != Some(token.client_id.as_str())
         {
@@ -3725,6 +3845,11 @@ impl Worker {
                     }));
                     self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(user.clone())))));
                     let premium = user.product.as_deref().map(|product| product == "premium");
+                    self.on_account_checked(premium);
+                } else if unchecked {
+                    // The name, picture and plan the app opened without.
+                    let premium = user.product.as_deref().map(|product| product == "premium");
+                    self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(user)))));
                     self.on_account_checked(premium);
                 }
             }
@@ -3909,6 +4034,8 @@ impl Worker {
         self.delete_stored_grant(CredentialSlot::Personal);
         self.web_tokens[CredentialSlot::Personal.index()] = None;
         self.web_client_id = client_id;
+        self.forget_deferred(ApiSource::Personal);
+        self.api.forget_quota();
         self.api.clear(ApiSource::Personal);
         self.emit(Event::WebApp { client_id: None });
         if self.web_client_id.is_some() {
@@ -3952,6 +4079,9 @@ impl Worker {
         }
         self.restore_pending = [false; 3];
         self.web_tokens = [None, None];
+        self.check_deferred = None;
+        self.unchecked = None;
+        self.api.forget_quota();
         self.playback_grant = None;
         self.pending_playback_grant = None;
         self.engine_busy = false;
@@ -10199,6 +10329,206 @@ mod authorization_tests {
         let _ = std::fs::remove_dir_all(worker.dirs.state.parent().unwrap());
     }
 
+    /// A worker whose stored Client ID grant Spotify will not check yet.
+    fn blocked_worker(
+        name: &str,
+    ) -> (
+        tokio::runtime::Runtime,
+        Worker,
+        std::sync::mpsc::Receiver<Event>,
+    ) {
+        let (runtime, mut worker, events) = worker(name);
+        // Keeps the stored playback sign-in from reaching for Spotify.
+        worker.network_reachable = false;
+        worker
+            .api
+            .set_state(ApiSource::Personal, SessionState::Authorizing);
+        worker
+            .api
+            .verification_client(ApiSource::Personal)
+            .activity()
+            .spend_sign_in_quota(Duration::from_secs(3600));
+        worker.check_deferred = Some(ApiSource::Personal);
+        (runtime, worker, events)
+    }
+
+    fn connected(events: &[Event]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Auth(AuthStatus::Connected { username }) => Some(username.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn described(events: &[Event]) -> Vec<User> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Api(response) => match response.as_ref() {
+                    ApiResponse::Me(Ok(user)) => Some(user.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The app opens on the stored playback sign-in, whichever of the two
+    /// answers comes first, and the check fills in the rest when it is done.
+    #[test]
+    fn a_used_up_quota_opens_the_app_on_the_stored_playback_account() {
+        let (runtime, mut worker, events) = blocked_worker("quota-opens");
+        let _entered = runtime.enter();
+        worker.open_unchecked();
+        assert!(!worker.signed_in, "nothing says whose account it is yet");
+        assert!(connected(&events.try_iter().collect::<Vec<_>>()).is_empty());
+
+        let lease = worker.credentials.lease(CredentialSlot::Playback);
+        worker.on_credentials_restored(
+            CredentialSlot::Playback,
+            lease,
+            Ok(crate::credentials::Loaded {
+                grant: Some(StoredGrant::Playback(Credentials::with_password(
+                    "alice",
+                    "dummy-grant",
+                ))),
+                warning: None,
+            }),
+        );
+        assert!(worker.signed_in);
+        assert_eq!(worker.api.account(), Some(AccountId::new("alice")));
+        let opened: Vec<_> = events.try_iter().collect();
+        assert_eq!(connected(&opened), ["alice"]);
+        assert_eq!(described(&opened), [User::known_by_id("alice")]);
+        assert!(
+            opened
+                .iter()
+                .any(|event| matches!(event, Event::Playback(LocalPlayback::WaitingForNetwork))),
+            "the stored playback sign-in is put to use"
+        );
+
+        let user = User {
+            id: "alice".into(),
+            display_name: Some("Alice".into()),
+            product: Some("premium".into()),
+            ..Default::default()
+        };
+        let token = crate::auth::StoredToken {
+            client_id: "personal".into(),
+            ..Default::default()
+        };
+        worker.on_web_verified(ApiSource::Personal, token, user.clone());
+        assert!(worker.signed_in);
+        assert!(worker.unchecked.is_none());
+        assert_eq!(worker.premium, Some(true));
+        let checked: Vec<_> = events.try_iter().collect();
+        assert!(
+            connected(&checked).is_empty(),
+            "the pages on show stay as they are"
+        );
+        assert_eq!(described(&checked), [user]);
+    }
+
+    /// Spotify's word on whose grant it is outranks the stored playback
+    /// sign-in's.
+    #[test]
+    fn a_check_that_names_another_account_replaces_the_assumed_one() {
+        let (runtime, mut worker, events) = blocked_worker("quota-other-account");
+        let _entered = runtime.enter();
+        worker.playback_grant = Some(Credentials::with_password("bob", "dummy-grant"));
+        worker.open_unchecked();
+        assert_eq!(worker.api.account(), Some(AccountId::new("bob")));
+        worker.network_reachable = true;
+        let generation = *worker.session.borrow();
+        let _ = events.try_iter().count();
+        worker.on_web_verified(
+            ApiSource::Personal,
+            crate::auth::StoredToken {
+                client_id: "personal".into(),
+                ..Default::default()
+            },
+            User {
+                id: "alice".into(),
+                product: Some("premium".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(worker.api.account(), Some(AccountId::new("alice")));
+        assert!(
+            *worker.session.borrow() > generation,
+            "bob's answers are stale"
+        );
+        assert!(worker.engine.is_none() && !worker.engine_busy);
+        let emitted: Vec<_> = events.try_iter().collect();
+        assert_eq!(connected(&emitted), ["alice"]);
+        assert!(
+            emitted
+                .iter()
+                .any(|event| matches!(event, Event::Playback(LocalPlayback::Failed(_)))),
+            "bob's playback sign-in is not used for alice"
+        );
+    }
+
+    /// Only a grant kept from an earlier run opens the app unchecked: the
+    /// older playback sign-in cannot vouch for one just approved.
+    #[test]
+    fn a_grant_just_approved_waits_for_its_check() {
+        for (restored, name) in [(true, "quota-restored"), (false, "quota-approved")] {
+            let (runtime, mut worker, _events) = blocked_worker(name);
+            let (commands, mut sent) = mpsc::unbounded_channel();
+            worker.commands = commands;
+            worker.check_deferred = None;
+            let _entered = runtime.enter();
+            worker.on_web_signed_in(
+                ApiSource::Personal,
+                crate::auth::StoredToken {
+                    client_id: "personal".into(),
+                    refresh_token: "dummy-refresh".into(),
+                    ..Default::default()
+                },
+                restored,
+            );
+            let command = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_millis(300), sent.recv()).await
+            });
+            assert_eq!(
+                matches!(
+                    command,
+                    Ok(Some(Command::WebCheckDeferred {
+                        source: ApiSource::Personal,
+                        ..
+                    }))
+                ),
+                restored
+            );
+            assert!(sent.try_recv().is_err(), "it is put off once, not retried");
+        }
+    }
+
+    #[test]
+    fn signing_out_forgets_the_wait_and_the_assumed_account() {
+        let (runtime, mut worker, events) = blocked_worker("quota-sign-out");
+        let _entered = runtime.enter();
+        worker.playback_grant = Some(Credentials::with_password("alice", "dummy-grant"));
+        worker.open_unchecked();
+        assert_eq!(worker.unchecked, Some(ApiSource::Personal));
+        worker.sign_out();
+        assert!(worker.unchecked.is_none() && worker.check_deferred.is_none());
+        assert!(worker.api.account().is_none());
+        assert!(
+            worker
+                .api
+                .verification_client(ApiSource::Personal)
+                .sign_in_quota_until()
+                .is_none()
+        );
+        let _ = events.try_iter().count();
+        worker.open_unchecked();
+        assert!(!worker.signed_in);
+    }
+
     #[test]
     fn restored_playback_requires_the_verified_account() {
         let (runtime, mut worker, events) = worker("playback-account-mismatch");
@@ -10592,6 +10922,16 @@ fn web_slot(source: ApiSource) -> CredentialSlot {
         ApiSource::Shared => CredentialSlot::Shared,
         ApiSource::Personal => CredentialSlot::Personal,
     }
+}
+
+/// How long to sleep before looking whether a quota wait is over. The timer
+/// stands still while the computer sleeps and the clock does not, so a long
+/// wait is looked at now and then.
+fn quota_nap(until: std::time::SystemTime) -> Duration {
+    until
+        .duration_since(std::time::SystemTime::now())
+        .unwrap_or_default()
+        .clamp(Duration::from_millis(50), Duration::from_secs(30))
 }
 
 fn playback_account_matches(credentials: &Credentials, account: Option<AccountId>) -> bool {

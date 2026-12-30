@@ -1567,6 +1567,9 @@ pub enum Action {
     OpenPersonalAppSetup,
     /// The listener closed the "Spotify is being slow" banner.
     CloseSlowBanner,
+    /// The listener closed the banner saying the Client ID's allowance is
+    /// used up.
+    CloseQuotaBanner,
     /// The listener closed the banner saying Spotify refused a song's
     /// audio key.
     CloseAudioKeyBanner,

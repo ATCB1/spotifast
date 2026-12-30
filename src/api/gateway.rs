@@ -267,6 +267,18 @@ impl ApiGateway {
         self.session(source).client()
     }
 
+    /// Whether the grant `client` was made for is still the one `source`
+    /// waits to have checked, rather than withdrawn or replaced.
+    pub fn still_checking(&self, source: ApiSource, client: &Arc<ApiClient>) -> bool {
+        let session = self.session(source);
+        session.state() != SessionState::Unavailable && Arc::ptr_eq(client, &session.client())
+    }
+
+    /// Forgets which endpoints Spotify refused for a used-up quota.
+    pub fn forget_quota(&self) {
+        self.personal.client().forget_quota();
+    }
+
     /// Psst's Home section query also carries a Web API grant as `sp_t`.
     /// Prefer the personal grant without waiting for shared verification.
     pub(crate) async fn home_context_token(

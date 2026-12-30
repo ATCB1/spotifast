@@ -55,6 +55,11 @@ const REMOTE_FRESH: Duration = Duration::from_secs(90);
 /// How often the open Friend activity panel asks for news.
 const FRIENDS_POLL: Duration = Duration::from_secs(15);
 const DEVICES_FRESH: Duration = Duration::from_secs(12);
+/// How often an open queue is read again.
+const QUEUE_FRESH: Duration = Duration::from_secs(20);
+/// How often an open queue is read again while the playback session is up:
+/// each new song and each change Spotify pushes reads it at once.
+const QUEUE_FRESH_PUSHED: Duration = Duration::from_secs(60);
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(280);
 /// Spotify's search answers offsets up to 1000 and no further.
 const MAX_SEARCH_OFFSET: u32 = 1000;
@@ -1197,6 +1202,9 @@ pub struct App {
     premium_notice_shown: bool,
     /// The "Spotify is being slow" banner is up at the top of the page.
     pub slow_banner: bool,
+    /// The listener closed the banner about the used-up allowance. It stays
+    /// away until Spotify answers again.
+    pub quota_banner_closed: bool,
     /// The banner saying Spotify refused this computer a song's audio key
     /// is up. It takes the slow banner's place while both are due.
     pub audio_key_banner: bool,
@@ -1453,6 +1461,9 @@ const SOLOIST_LOADING_GRACE: Duration = Duration::from_secs(10);
 /// How soon to look again for a Soloist that just signed in: Spotify lists it
 /// about a second later.
 const SOLOIST_DEVICE_RETRY: Duration = Duration::from_secs(1);
+/// How often to look for a Soloist Spotify still has not listed after
+/// `SOLOIST_PAIRING_GRACE`: it may take the listener to bring it back.
+const SOLOIST_DEVICE_OVERDUE: Duration = Duration::from_secs(60);
 /// Every start reports pairing until Soloist answers, and a dropped session
 /// usually comes back. Only past this does it need the listener.
 pub(crate) const SOLOIST_PAIRING_GRACE: Duration = Duration::from_secs(20);
@@ -1955,6 +1966,7 @@ impl App {
             last_unavailable_reconnect: None,
             premium_notice_shown: false,
             slow_banner: false,
+            quota_banner_closed: false,
             audio_key_banner: false,
             audio_key_banner_closed: false,
             shared_rate_limits_seen: 0,
@@ -2324,6 +2336,20 @@ impl App {
             }
     }
 
+    /// Until when Spotify refuses some requests because the Client ID's
+    /// allowance is used up. `None` while it refuses none.
+    pub fn quota_until(&self) -> Option<std::time::SystemTime> {
+        self.backend.activity().quota_until()
+    }
+
+    /// Soloist plays only once the account's device list names it, and a
+    /// used-up allowance can keep that list out of reach for hours. The
+    /// built-in player stands in until the list can be read: the one case
+    /// where it plays with Soloist chosen.
+    fn soloist_out_of_reach(&self) -> bool {
+        self.soloist_device_id.is_none() && self.backend.activity().devices_quota_spent()
+    }
+
     pub fn user_id(&self) -> Option<&str> {
         self.user.as_ref().map(|user| user.id.as_str())
     }
@@ -2591,6 +2617,7 @@ impl App {
         self.settings.soloist_enabled
             && !(matches!(self.soloist_status, crate::soloist::Status::Ready { .. })
                 && self.soloist_device_id.is_some())
+            && !self.soloist_out_of_reach()
     }
 
     pub fn soloist_wait_message(&self) -> Cow<'static, str> {
@@ -5377,7 +5404,17 @@ impl App {
         {
             self.backend.api(ApiRequest::Track { id: id.clone() });
         }
-        self.request_contains(vec![now.uri.clone()]);
+        let mut uris = vec![now.uri.clone()];
+        if self.show_now_playing_panel {
+            // The panel's Follow button, asked about in the same request.
+            uris.extend(
+                now.artists
+                    .first()
+                    .and_then(|artist| artist.id.as_deref())
+                    .map(|id| format!("spotify:artist:{id}")),
+            );
+        }
+        self.request_contains(uris);
         if let Some(url) = now.art_small.or(now.art_url) {
             self.tint_for(Some(&url));
         }
@@ -5601,6 +5638,16 @@ impl App {
             self.shared_rate_limited_at = Some(Instant::now());
         }
         self.maybe_show_slow_banner(jiff::Timestamp::now());
+        match self.quota_until() {
+            // The banner goes when the wait is over.
+            Some(until) => ctx.request_repaint_after(
+                until
+                    .duration_since(std::time::SystemTime::now())
+                    .unwrap_or_default()
+                    + PASS_SLACK,
+            ),
+            None => self.quota_banner_closed = false,
+        }
 
         // Not on a metered connection or without internet: the check waits
         // for a connection that will do, and checking by hand still works.
@@ -5686,11 +5733,7 @@ impl App {
                 self.poll_remote(true);
             }
             let awaited = self.soloist_device_awaited();
-            let fresh = if self.soloist_device_retry_soon() {
-                SOLOIST_DEVICE_RETRY
-            } else {
-                DEVICES_FRESH
-            };
+            let fresh = self.devices_fresh();
             if (self.show_devices || awaited)
                 && !self.devices_loading
                 && self
@@ -5704,7 +5747,7 @@ impl App {
                 && !self.queue.is_loading()
                 && self
                     .queue_fetched_at
-                    .is_none_or(|at| at.elapsed() > Duration::from_secs(20))
+                    .is_none_or(|at| at.elapsed() > self.queue_fresh())
             {
                 self.refresh_queue(false);
             }
@@ -9817,7 +9860,11 @@ impl App {
                     // The signed-in account is an adder on every playlist
                     // it edits. Seed its name and picture so a row added
                     // optimistically resolves them without a later lookup.
-                    self.set_user_name(user.id.clone(), Some(user.name().to_string()));
+                    // An account Spotify has not described yet has no name
+                    // to seed, only its id.
+                    if user != crate::api::models::User::known_by_id(&user.id) {
+                        self.set_user_name(user.id.clone(), Some(user.name().to_string()));
+                    }
                     self.set_user_image(
                         user.id.clone(),
                         pick_image(&user.images, 64).map(str::to_owned),
@@ -16547,6 +16594,7 @@ impl App {
                     self.apply(Action::ToggleDevicesPopup, ctx);
                 }
             }
+            Action::CloseQuotaBanner => self.quota_banner_closed = true,
             Action::CloseSlowBanner => {
                 self.slow_banner = false;
                 let banner = &mut self.settings.slow_app_banner;
@@ -18192,6 +18240,26 @@ impl App {
                 None => log::info!("Soloist is verified, {waited} s after signing in"),
             }
             self.soloist_unverified = reason;
+        }
+    }
+
+    /// How old the device list may grow while something needs it.
+    fn devices_fresh(&self) -> Duration {
+        if self.soloist_device_retry_soon() {
+            SOLOIST_DEVICE_RETRY
+        } else if self.show_devices || self.soloist_status_at.elapsed() < SOLOIST_PAIRING_GRACE {
+            DEVICES_FRESH
+        } else {
+            SOLOIST_DEVICE_OVERDUE
+        }
+    }
+
+    /// How old an open queue may grow before it is read again.
+    fn queue_fresh(&self) -> Duration {
+        if self.local_ready {
+            QUEUE_FRESH_PUSHED
+        } else {
+            QUEUE_FRESH
         }
     }
 
@@ -31451,6 +31519,96 @@ mod tests {
         assert_eq!(app.tray_wait, None, "a panel shows the item");
         app.check_tray_wait(started + TRAY_WAIT, false);
         assert!(!app.wants_show);
+        app.backend.shutdown();
+    }
+
+    /// With the device list refused for hours, waiting for Soloist would mean
+    /// no music at all: the built-in player plays until the list is back.
+    #[test]
+    fn a_used_up_quota_lets_the_built_in_player_stand_in_for_soloist() {
+        use crate::soloist::{Status, Update};
+        let mut app = test_app("soloist-out-of-reach");
+        app.backend.set_offline(true);
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        app.soloist_onboarding = crate::settings::SoloistOnboarding::Complete;
+        app.settings.soloist_enabled = true;
+        app.local_ready = true;
+        app.on_soloist(Update::Status(Status::Ready {
+            name: "owned".into(),
+            version: "test".into(),
+            expires: u64::MAX,
+        }));
+        assert!(app.soloist_waiting());
+
+        // Another endpoint's quota says nothing about the device list's.
+        app.backend
+            .activity()
+            .spend_sign_in_quota(Duration::from_secs(60));
+        assert!(app.soloist_waiting());
+
+        app.backend
+            .activity()
+            .spend_devices_quota(Duration::from_secs(60));
+        assert!(!app.soloist_waiting());
+        assert_eq!(app.soloist_view(), SoloistView::App);
+        assert!(matches!(app.target(), Target::Local));
+        app.local.connected = true;
+        app.play_request(PlayRequest::tracks(vec!["spotify:track:a".into()]), false);
+        assert!(app.queued_play.is_none(), "nothing is held for Soloist");
+        assert!(app.settings.soloist_enabled, "the choice itself stays");
+
+        app.backend.activity().spend_devices_quota(Duration::ZERO);
+        assert!(app.soloist_waiting(), "Soloist's turn again");
+        app.backend.shutdown();
+    }
+
+    /// A Soloist that Spotify never lists, and a queue left open, must not
+    /// use up the allowance by themselves.
+    #[test]
+    fn lists_nobody_waits_for_are_read_less_often() {
+        use crate::soloist::{Status, Update};
+        let mut app = test_app("fewer-reads");
+        app.settings.soloist_enabled = true;
+        app.on_soloist(Update::Status(Status::Ready {
+            name: "owned".into(),
+            version: "test".into(),
+            expires: u64::MAX,
+        }));
+        app.devices_failed = false;
+        app.soloist_status_at = Instant::now();
+        assert_eq!(app.devices_fresh(), SOLOIST_DEVICE_RETRY);
+        app.soloist_status_at = Instant::now()
+            .checked_sub(SOLOIST_PAIRING_GRACE + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(app.devices_fresh(), SOLOIST_DEVICE_OVERDUE);
+        app.show_devices = true;
+        assert_eq!(app.devices_fresh(), DEVICES_FRESH, "someone is looking");
+
+        app.local_ready = false;
+        assert_eq!(app.queue_fresh(), QUEUE_FRESH);
+        app.local_ready = true;
+        assert_eq!(app.queue_fresh(), QUEUE_FRESH_PUSHED);
+        app.backend.shutdown();
+    }
+
+    /// The banner closes for as long as the wait it is about, not for good.
+    #[test]
+    fn a_closed_quota_banner_comes_back_with_the_next_wait() {
+        let ctx = egui::Context::default();
+        let mut app = test_app("quota-banner");
+        app.backend
+            .activity()
+            .spend_sign_in_quota(Duration::from_secs(60));
+        assert!(app.quota_until().is_some());
+        app.apply(Action::CloseQuotaBanner, &ctx);
+        app.tick(&ctx);
+        assert!(app.quota_banner_closed);
+        app.backend.activity().spend_sign_in_quota(Duration::ZERO);
+        app.tick(&ctx);
+        assert!(app.quota_until().is_none());
+        assert!(!app.quota_banner_closed);
         app.backend.shutdown();
     }
 

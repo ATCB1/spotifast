@@ -55,6 +55,19 @@ Everything below this section is the original README.
 - Lists in the side panels no longer fade out at their edges, which dimmed the
   first and last rows.
 
+**Opens and plays when Spotify's allowance runs out**
+
+- Spotify gives each Client ID an allowance of requests. Once it was used up,
+  the app sat on "Connecting to Spotify…" and asked again every minute. Now it
+  opens on the saved playback sign-in, so music and playlists work, and a
+  banner says when Spotify will answer the rest.
+- It waits for as long as Spotify asks before trying a refused request again.
+- If Spotify refuses the device list, the built-in player stands in for
+  Soloist until the list is back.
+- It asks for less. Looking for a Soloist that Spotify has not listed slows
+  to once a minute instead of every 12 seconds, and so does reading an open
+  queue, from every 20, while playback on this computer is set up.
+
 Nothing else differs from the original. These builds are not signed by its
 developer, and official updates do not include these changes.
 

@@ -4,10 +4,10 @@
 //! concurrency, honors `Retry-After`, and formats API errors. The gateway
 //! handles capability differences before dispatch.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -33,6 +33,14 @@ const RATE_LIMIT_RETRIES: u32 = 3;
 /// How many items one library change may name.
 const LIBRARY_BATCH: usize = 40;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// How long a used-up quota is left alone when Spotify does not say.
+const QUOTA_WAIT_UNSAID: Duration = Duration::from_secs(15 * 60);
+/// The longest quota wait believed. Spotify has asked for most of a day.
+const MAX_QUOTA_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// The endpoint a sign-in is checked with.
+const ME: &str = "/me";
+/// The endpoint that lists the account's devices.
+const DEVICES: &str = "/me/player/devices";
 
 #[derive(Clone, Debug, Error)]
 pub enum ApiError {
@@ -89,6 +97,21 @@ fn is_quota_exhausted(body: &str) -> bool {
 fn logged_path(path: &str) -> &str {
     let path = path.strip_prefix(BASE_URL).unwrap_or(path);
     path.split('?').next().unwrap_or_default()
+}
+
+/// The endpoint a path belongs to, without the ids in it. Spotify groups
+/// endpoints into quotas it does not publish and asks that only the refused
+/// ones be left alone, so each is held back by itself.
+fn endpoint(method: &Method, path: &str) -> String {
+    let path = logged_path(path);
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    match parts.as_slice() {
+        // Nothing under `/me` names an id.
+        ["me", ..] => format!("{method} {path}"),
+        [kind, _, rest, ..] => format!("{method} /{kind}/*/{rest}"),
+        [kind, _] => format!("{method} /{kind}/*"),
+        _ => format!("{method} {path}"),
+    }
 }
 
 /// Where bearer tokens come from.
@@ -312,6 +335,10 @@ pub struct NetActivity {
     /// How many times Spotify answered the shared app with "too many
     /// requests", so the interface can suggest a personal app.
     shared_rate_limits: AtomicU64,
+    /// Until when Spotify refuses each app each endpoint because its quota
+    /// is used up, by the clock on the wall: a wait can outlast a night
+    /// asleep.
+    quota: Mutex<HashMap<(ApiSource, String), SystemTime>>,
 }
 
 impl Default for NetActivity {
@@ -321,6 +348,7 @@ impl Default for NetActivity {
             in_flight: AtomicUsize::new(0),
             busy_since_ms: AtomicU64::new(0),
             shared_rate_limits: AtomicU64::new(0),
+            quota: Mutex::default(),
         }
     }
 }
@@ -350,6 +378,74 @@ impl NetActivity {
         if source == ApiSource::Shared {
             self.shared_rate_limits.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    fn note_quota(&self, source: ApiSource, endpoint: String, until: SystemTime) {
+        self.quota
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .insert((source, endpoint), until);
+    }
+
+    /// Until when Spotify refuses `source` this endpoint, if it still does.
+    fn quota_wait(&self, source: ApiSource, endpoint: &str) -> Option<SystemTime> {
+        let now = SystemTime::now();
+        self.quota
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .iter()
+            .find(|((app, refused), _)| *app == source && refused == endpoint)
+            .map(|(_, until)| *until)
+            .filter(|until| *until > now)
+    }
+
+    /// When the last of the endpoints Spotify refuses for a used-up quota
+    /// answers again. `None` while it refuses none.
+    pub fn quota_until(&self) -> Option<SystemTime> {
+        let now = SystemTime::now();
+        self.quota
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .values()
+            .copied()
+            .filter(|until| *until > now)
+            .max()
+    }
+
+    /// Whether the account's devices cannot be listed for a used-up quota.
+    pub fn devices_quota_spent(&self) -> bool {
+        let devices = endpoint(&Method::GET, DEVICES);
+        [ApiSource::Personal, ApiSource::Shared]
+            .into_iter()
+            .any(|source| self.quota_wait(source, &devices).is_some())
+    }
+
+    /// Forgets what was refused: another account may have quota left.
+    fn forget_quota(&self) {
+        self.quota
+            .lock()
+            .unwrap_or_else(|lock| lock.into_inner())
+            .clear();
+    }
+
+    /// As if Spotify had refused the sign-in check for `wait`.
+    #[cfg(any(test, feature = "demo"))]
+    pub(crate) fn spend_sign_in_quota(&self, wait: Duration) {
+        self.note_quota(
+            ApiSource::Personal,
+            endpoint(&Method::GET, ME),
+            SystemTime::now() + wait,
+        );
+    }
+
+    /// As if Spotify had refused the device list for `wait`.
+    #[cfg(test)]
+    pub(crate) fn spend_devices_quota(&self, wait: Duration) {
+        self.note_quota(
+            ApiSource::Personal,
+            endpoint(&Method::GET, DEVICES),
+            SystemTime::now() + wait,
+        );
     }
 
     /// Requests have been in flight continuously for at least `for_at_least`.
@@ -525,6 +621,23 @@ impl ApiClient {
         response.json().await.map_err(ApiError::from)
     }
 
+    /// Until when Spotify will not check this app's sign-in, its quota being
+    /// used up.
+    pub fn sign_in_quota_until(&self) -> Option<SystemTime> {
+        self.activity
+            .quota_wait(self.source, &endpoint(&Method::GET, ME))
+    }
+
+    /// Forgets which endpoints Spotify refused for a used-up quota.
+    pub fn forget_quota(&self) {
+        self.activity.forget_quota();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn activity(&self) -> &NetActivity {
+        &self.activity
+    }
+
     /// Whether requests are waiting out a `Retry-After` from Spotify.
     pub async fn cooling_down(&self) -> bool {
         *self.cooldown_until.lock().await > Instant::now()
@@ -575,6 +688,10 @@ impl ApiClient {
             format!("{base}{path}")
         };
         let provider = self.provider()?;
+        let endpoint = endpoint(&method, path);
+        if self.activity.quota_wait(self.source, &endpoint).is_some() {
+            return Err(ApiError::QuotaExhausted);
+        }
         let started = Instant::now();
         // This is one logical request even when it waits for another request
         // or for a Retry-After cooldown. Keep the interface's activity signal
@@ -593,6 +710,10 @@ impl ApiClient {
             // After the permit: a 429 answered while this request queued has
             // extended the cooldown, and sending now would only earn another.
             self.wait_for_cooldown().await;
+            // Several can queue before the first of them is refused.
+            if self.activity.quota_wait(self.source, &endpoint).is_some() {
+                return Err(ApiError::QuotaExhausted);
+            }
             let token = provider.access_token().await?;
             let mut request = self
                 .http
@@ -619,16 +740,26 @@ impl ApiClient {
                 continue;
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
-                let wait = response
+                let asked = response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.parse::<u64>().ok())
-                    .map_or(Duration::from_secs(1), Duration::from_secs);
+                    .map(Duration::from_secs);
                 let text = response.text().await.unwrap_or_default();
                 if is_quota_exhausted(&text) {
+                    let wait = asked.unwrap_or(QUOTA_WAIT_UNSAID).min(MAX_QUOTA_WAIT);
+                    log::warn!(
+                        "Spotify quota used up source={} endpoint={endpoint} wait_s={} said={}",
+                        self.source,
+                        wait.as_secs(),
+                        asked.is_some()
+                    );
+                    self.activity
+                        .note_quota(self.source, endpoint, SystemTime::now() + wait);
                     return Err(ApiError::QuotaExhausted);
                 }
+                let wait = asked.unwrap_or(Duration::from_secs(1));
                 // A rejected queue append is safe to retry. Keep its place
                 // in the write lock and honor the full server-requested wait.
                 // Other requests retain their existing bounded retry policy.
@@ -740,11 +871,11 @@ impl ApiClient {
     // ---- identity and player ---------------------------------------------
 
     pub async fn me(&self) -> Result<User> {
-        self.get("/me", &[]).await
+        self.get(ME, &[]).await
     }
 
     pub async fn devices(&self) -> Result<Vec<Device>> {
-        let list: DeviceList = self.get("/me/player/devices", &[]).await?;
+        let list: DeviceList = self.get(DEVICES, &[]).await?;
         Ok(list.devices)
     }
 
@@ -2475,6 +2606,106 @@ mod tests {
         assert!(!is_quota_exhausted(
             r#"{"error":{"status":429,"message":"Too many requests"}}"#
         ));
+    }
+
+    #[test]
+    fn an_endpoint_is_named_without_the_ids_in_it() {
+        for (path, name) in [
+            ("/me", "GET /me"),
+            ("/me/player/devices", "GET /me/player/devices"),
+            ("/playlists/pl1", "GET /playlists/*"),
+            ("/playlists/pl1/items?offset=50", "GET /playlists/*/items"),
+            ("/search?q=words", "GET /search"),
+            (
+                "https://api.spotify.com/v1/me/tracks?offset=50",
+                "GET /me/tracks",
+            ),
+        ] {
+            assert_eq!(endpoint(&Method::GET, path), name);
+        }
+        assert_ne!(
+            endpoint(&Method::GET, "/me/player"),
+            endpoint(&Method::PUT, "/me/player")
+        );
+    }
+
+    /// Spotify asks for the refused endpoint to be left alone until its
+    /// `Retry-After` has passed, and says nothing against the others.
+    #[tokio::test]
+    async fn a_used_up_quota_holds_back_only_its_own_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = client_with_token(
+            Some(format!("http://{}", listener.local_addr().unwrap())),
+            "token",
+        );
+        let server = tokio::spawn(async move {
+            let mut asked = Vec::new();
+            for (head, body) in [
+                (
+                    "429 Too Many Requests\r\nRetry-After: 7200",
+                    r#"{"error":{"status":429,"message":"no","reason":"QUOTA_EXCEEDED"}}"#,
+                ),
+                ("200 OK", r#"{"devices":[]}"#),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = String::from_utf8(request).unwrap();
+                asked.push(request.lines().next().unwrap().to_string());
+                let length = body.len();
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            asked
+        });
+        assert!(client.sign_in_quota_until().is_none());
+        // Only the first of these reaches Spotify: the server above has no
+        // answer for the others.
+        for _ in 0..3 {
+            assert!(matches!(client.me().await, Err(ApiError::QuotaExhausted)));
+        }
+        let left = client
+            .sign_in_quota_until()
+            .unwrap()
+            .duration_since(SystemTime::now())
+            .unwrap();
+        assert!(left > Duration::from_secs(7100) && left <= Duration::from_secs(7200));
+        assert_eq!(client.activity.quota_until(), client.sign_in_quota_until());
+        assert!(!client.activity.devices_quota_spent());
+        assert!(client.devices().await.unwrap().is_empty());
+        assert_eq!(
+            server.await.unwrap(),
+            [
+                "GET /me HTTP/1.1".to_string(),
+                "GET /me/player/devices HTTP/1.1".to_string()
+            ]
+        );
+        client.forget_quota();
+        assert!(client.sign_in_quota_until().is_none());
+    }
+
+    /// Each app has a quota of its own, and a wait that is over holds
+    /// nothing back.
+    #[test]
+    fn a_quota_wait_belongs_to_one_app_and_ends() {
+        let activity = NetActivity::default();
+        activity.spend_devices_quota(Duration::from_secs(60));
+        let devices = endpoint(&Method::GET, DEVICES);
+        assert!(activity.quota_wait(ApiSource::Personal, &devices).is_some());
+        assert!(activity.quota_wait(ApiSource::Shared, &devices).is_none());
+        activity.spend_devices_quota(Duration::ZERO);
+        assert!(!activity.devices_quota_spent());
+        assert!(activity.quota_until().is_none());
     }
 
     #[test]
