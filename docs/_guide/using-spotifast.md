@@ -787,7 +787,10 @@ of the Queue, Lyrics or Listening activity panel, and shares the Queue's width.
 
 The lyrics follow the song; click a line to jump to it. The buttons above them
 open the Lyrics panel and full screen lyrics. In a dark theme both show the
-cover, blurred, behind the words. A song without lyrics leaves
+cover, blurred, behind the words. The disc in the Lyrics panel's
+header switches to the cover and artist, and the microphone there switches
+back. A song without words shows its cover and artist instead of an empty
+panel, until the next song that has some. A song without lyrics leaves
 them out. Under them are the artist's picture, monthly listeners and
 biography, with a button to follow them. The large cover opens the album, as
 the song's title in the player bar does. The picture, listeners and biography

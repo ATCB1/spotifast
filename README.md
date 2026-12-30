@@ -69,19 +69,26 @@ Everything below this section is the original README.
   to once a minute instead of every 12 seconds, and so does reading an open
   queue, from every 20, while playback on this computer is set up.
 
-**No visualizers, and no capture of the sound**
+**Less in it**
 
-- MilkDrop is left out of the build, and the moving spectrum and waveform
-  behind the player bar are gone.
-- Soloist plays by itself instead of being captured and played again. Apps
-  that set the volume or equalizer of other apps, such as FineTune, used to
-  capture it too and play it a second time at full volume. Spotifast's own
-  equalizer does not apply to Soloist in return.
+- The Winamp mini player and its skins, MilkDrop, the visualizers and the
+  equalizer are gone, with the code, settings and shortcuts behind them:
+  over 45,000 lines. The guides under `docs/` still describe them.
+- Soloist plays by itself instead of being captured and played again, which
+  only the equalizer and visualizers needed. Apps that set the volume or
+  equalizer of other apps, such as FineTune, used to capture it too and play
+  it a second time at full volume.
+
+**Lyrics in the sidebar**
+
+- A button in the Lyrics and Now playing panels switches between the two.
+- A song without lyrics shows its cover and artist instead, until the next
+  song that has some.
+- The Lyrics panel shows the cover, blurred, behind the words, as the full
+  screen view does, with the line being sung in white.
 
 **Smaller things**
 
-- The Lyrics panel shows the cover, blurred, behind the words, as the full
-  screen view does.
 - macOS asks for the keychain about one item after an update, not about each
   saved sign-in.
 

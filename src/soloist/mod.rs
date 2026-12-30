@@ -56,7 +56,6 @@ pub enum Failure {
     SlowStart,
     Stopped,
     Unstable,
-    AudioLost,
     Expired,
     /// Spotify's current build kept crashing here, and there is no working
     /// build to go back to.
@@ -98,7 +97,6 @@ impl Failure {
             Self::SlowStart => gettext(locale, "Soloist took too long to start."),
             Self::Stopped => gettext(locale, "Soloist stopped unexpectedly."),
             Self::Unstable => gettext(locale, "Soloist keeps losing its connection."),
-            Self::AudioLost => gettext(locale, "Soloist lost its audio output."),
             Self::Expired => gettext(
                 locale,
                 "This Soloist build has expired, and Spotify hasn't published a new one yet.",
@@ -153,7 +151,6 @@ impl Status {
 #[derive(Clone, Debug)]
 pub enum Update {
     Status(Status),
-    Audio(bool),
     OutputVolume,
     Changed {
         queue: bool,
@@ -248,7 +245,6 @@ pub struct Config {
     pub lease: Lease,
     pub http: Http,
     pub notify: Notify,
-    pub audio_config: crate::player::EngineConfig,
     pub output_volume: OutputVolume,
     pub prefs: quality::Prefs,
 }
@@ -282,7 +278,6 @@ async fn run(args: Config, client: Client, mut stopped: watch::Receiver<bool>) -
         lease,
         http,
         notify,
-        audio_config,
         output_volume,
         prefs,
     } = args;
@@ -409,7 +404,6 @@ async fn run(args: Config, client: Client, mut stopped: watch::Receiver<bool>) -
                 http: &http,
                 notify: &notify,
                 client: &client,
-                audio_config: &audio_config,
                 output_volume: &output_volume,
                 prefs,
             },
@@ -566,7 +560,6 @@ struct Player<'a> {
     http: &'a Http,
     notify: &'a Notify,
     client: &'a Client,
-    audio_config: &'a crate::player::EngineConfig,
     output_volume: &'a OutputVolume,
     prefs: quality::Prefs,
 }
@@ -586,7 +579,6 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         http,
         notify,
         client,
-        audio_config,
         output_volume,
         prefs,
     } = player;
@@ -599,28 +591,7 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         quality::apply(&account, &prefs);
     })
     .await;
-    // PipeWire can run beside PulseAudio with no audio of its own (#1217).
-    #[cfg(target_os = "linux")]
-    let server = audio::Server::probe().await;
-    #[cfg(target_os = "linux")]
-    let routes = server.routes();
-    #[cfg(not(target_os = "linux"))]
-    let routes = true;
-    let bridge = if routes {
-        audio::Bridge::open(audio_config.clone(), output_volume.clone()).await
-    } else {
-        None
-    };
     let mut command = tokio::process::Command::new(build.path(root));
-    #[cfg(target_os = "linux")]
-    if let Some(bridge) = &bridge {
-        play_into(&mut command, &bridge.name);
-    }
-    #[cfg(target_os = "linux")]
-    if server.hides_from_child() {
-        log::info!("PipeWire plays no audio here, so Soloist uses its ordinary output");
-        command.env("PIPEWIRE_REMOTE", audio::NO_PIPEWIRE);
-    }
     command
         .args([
             "--device-name",
@@ -673,9 +644,6 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
     .await;
     #[cfg(target_os = "macos")]
     exit_guard::watch(child.id());
-    if let Some(bridge) = &bridge {
-        bridge.child(child.id().context("Missing Soloist process")?);
-    }
     let mut cancellation = stopped.clone();
     // Whether the API came up, this run's good run is still to be recorded,
     // and it has played: what decides whether an exit counts against the
@@ -727,11 +695,6 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
             name: name.into(),
             version: build.version.clone(),
         }));
-        let mut audio_tick = tokio::time::interval(Duration::from_millis(250));
-        let mut audio_routed = false;
-        let mut repairs = audio::Repairs::default();
-        let mut rebuilt_at: Option<Instant> = None;
-        let mut source_volume = volume::SourceVolume::default();
         let mut listening_volume = volume::ListeningVolume::default();
         let mut idle = false;
         let mut active = true;
@@ -752,34 +715,6 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
             let mut reconnected = false;
             tokio::select! {
                 _ = stopped.changed() => return Ok(Outcome::Stopped),
-                _ = audio_tick.tick(), if bridge.is_some() => {
-                    let bridge = bridge.as_ref().expect("audio bridge");
-                    if bridge.failed() {
-                        if !cfg!(target_os = "linux") { bail!(Failure::AudioLost); }
-                        match repairs.next(Instant::now()) {
-                            audio::Repair::Wait => {}
-                            audio::Repair::Rebuild => {
-                                log::warn!("Rebuilding Soloist's audio route after: {}", bridge.fault().unwrap_or_default());
-                                if bridge.rebuild().await { rebuilt_at = Some(Instant::now()); }
-                            }
-                            audio::Repair::GiveUp => bail!(Failure::AudioLost),
-                        }
-                        continue;
-                    }
-                    // A rebuilt route Soloist never came back to is a player
-                    // playing into nothing: only starting it again helps.
-                    if bridge.routed() { rebuilt_at = None; }
-                    client.audio_delay(bridge.delay_ms());
-                    if rebuilt_at.is_some_and(|at| at.elapsed() >= REROUTE_LIMIT) && bridge.playing() {
-                        log::warn!("Soloist did not return to its rebuilt audio route");
-                        bail!(Failure::AudioLost);
-                    }
-                    if source_volume.maintain(logged_in && bridge.owns_output_volume(), Instant::now())? {
-                        reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"set_volume", "volume":100})).await?;
-                        reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
-                    }
-                    if bridge.routed() != audio_routed { audio_routed = bridge.routed(); notify(Update::Audio(audio_routed)); }
-                }
                 exit = child.wait() => {
                     let exit = exit?;
                     log::warn!("Soloist exited: {exit}");
@@ -832,17 +767,10 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                     let (message, received_after_reconnect) = message?;
                     reconnected |= received_after_reconnect;
                     if let Some(message) = message {
-                        let owned = bridge.as_ref().is_some_and(|bridge| bridge.owns_output_volume());
-                        let (restore, kept) = listening_volume.observe(&message, logged_in && !owned, output_volume, Instant::now());
+                        let (restore, kept) = listening_volume.observe(&message, logged_in, output_volume, Instant::now());
                         if kept { notify(Update::OutputVolume); }
-                        if let Some(bridge) = &bridge { bridge.update(&message); }
                         if let Some(volume) = restore {
                             reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"set_volume", "volume":volume})).await?;
-                            reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
-                        }
-                        if source_volume.observe(&message, output_volume) { notify(Update::OutputVolume); }
-                        if source_volume.maintain(logged_in && message["logged_in"] != false && bridge.as_ref().is_some_and(|bridge| bridge.owns_output_volume()), Instant::now())? {
-                            reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"set_volume", "volume":100})).await?;
                             reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
                         }
                         let kind = message["type"].as_str().unwrap_or_default();
@@ -853,7 +781,6 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                                 logged_in = authenticated;
                                 if logged_in {
                                     notify(Update::Status(Status::Ready { name: name.into(), version: build.version.clone(), expires: build.built + 90 * install::DAY }));
-                                    if let Some(bridge) = &bridge { notify(Update::Audio(bridge.routed())); }
                                     reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"get_state"})).await?;
                                 }
                                 else { client.bind(None); notify(Update::Status(Status::Pairing { name: name.into(), version: build.version.clone() })); }
@@ -927,22 +854,8 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
     bond.release();
     #[cfg(target_os = "macos")]
     exit_guard::watch(None);
-    drop(bridge);
-    notify(Update::Audio(false));
     notify(Update::Stream(None));
     result
-}
-
-/// Points Soloist's stream at the private `sink`, whether it plays through
-/// PipeWire itself or through pipewire-pulse.
-#[cfg(target_os = "linux")]
-fn play_into(command: &mut tokio::process::Command, sink: &str) {
-    let set = |name| std::env::var(name).unwrap_or_default();
-    command
-        .args(["--pipewire-device", sink])
-        .env("PIPEWIRE_PROPS", audio::child_props(&set("PIPEWIRE_PROPS")))
-        .env("PULSE_SINK", sink)
-        .env("PULSE_PROP", audio::pulse_props(&set("PULSE_PROP")));
 }
 
 /// Says so if the realtime limit may be what ended Soloist: one of its audio
@@ -1100,9 +1013,6 @@ const OUTPUT_LIMIT: usize = 1 << 20;
 const LISTENING_LINE: &str = "websocket server listening on ";
 const REGISTERED_LINE: &str = "hm://connect-state/v1/cluster";
 const PORT_FALLBACK: Duration = Duration::from_millis(250);
-
-/// How long a playing Soloist has to find its rebuilt audio route.
-const REROUTE_LIMIT: Duration = Duration::from_secs(5);
 
 /// A second dropped event socket this soon after the last ends the player.
 const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
@@ -1676,13 +1586,6 @@ mod tests {
         };
         let store = crate::credentials::Store::in_memory(dirs.clone());
         let (events, mut receive) = tokio::sync::mpsc::unbounded_channel();
-        let audio_config = crate::app::engine_config(
-            &dirs,
-            &crate::settings::Settings::default(),
-            crate::settings::ProxyConfig::Off,
-            crate::vis::AudioTap::new(),
-            crate::eq::shared(),
-        );
         let handle = Handle::start(Config {
             dirs,
             account: "native-smoke-test".into(),
@@ -1693,7 +1596,6 @@ mod tests {
             notify: Arc::new(move |event| {
                 let _ = events.send(event);
             }),
-            audio_config,
             output_volume: OutputVolume::default(),
             prefs: quality::Prefs::default(),
         });

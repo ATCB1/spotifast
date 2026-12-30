@@ -1186,8 +1186,8 @@ pub enum Event {
         volume: u16,
     },
     Api(Box<ApiResponse>),
-    /// The colours drawn from a cover, the accent first, for the
-    /// visualizer: none when it has none to give, so nothing asks again, or
+    /// The colours drawn from a cover, the accent first:
+    /// none when it has none to give, so nothing asks again, or
     /// why it could not be read for now.
     Accent {
         url: String,
@@ -2587,7 +2587,6 @@ impl Worker {
                                 lease: self.credentials.lease(CredentialSlot::Soloist),
                                 http: self.http.clone(),
                                 notify,
-                                audio_config: self.engine_config.clone(),
                                 output_volume: self.soloist_output_volume.clone(),
                                 prefs,
                             }));
@@ -9524,8 +9523,6 @@ mod authorization_tests {
             &dirs,
             &crate::settings::Settings::default(),
             ProxyConfig::Off,
-            crate::vis::AudioTap::new(),
-            crate::eq::shared(),
         );
         let mut backend = Backend::spawn(dirs, config, None, Waker::default(), false);
         let thread = backend.thread.take().unwrap();
@@ -9838,13 +9835,7 @@ mod authorization_tests {
             cache: root.join("cache"),
         };
         let settings = crate::settings::Settings::default();
-        let config = crate::app::engine_config(
-            &dirs,
-            &settings,
-            ProxyConfig::Off,
-            crate::vis::AudioTap::new(),
-            crate::eq::shared(),
-        );
+        let config = crate::app::engine_config(&dirs, &settings, ProxyConfig::Off);
         let http = Http::new(crate::http::plain_client());
         let art = ArtLoader::new(http.clone(), runtime.handle().clone(), dirs.art_cache_dir());
         let (sender, events) = std::sync::mpsc::channel();

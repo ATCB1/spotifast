@@ -24,12 +24,10 @@ pub mod search;
 pub mod settings;
 pub mod show;
 pub mod sidebar;
-pub mod skin_cards;
 mod soloist;
 pub mod topbar;
 mod update;
 pub mod widgets;
-pub mod winamp;
 
 use egui::{Align2, Color32, Context, CornerRadius, Frame, Id, Margin, Rect, Stroke, vec2};
 
@@ -43,9 +41,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let ctx = &ctx;
     keys::handle(app, ctx);
-    for path in winamp::dropped_skins(ctx) {
-        app.actions.push(Action::InstallSkin(path));
-    }
     let signed_in = app.is_connected() && app.user.is_some();
     let connecting = matches!(app.auth, AuthStatus::Connecting | AuthStatus::Starting)
         || (app.is_connected() && app.user.is_none());
@@ -71,19 +66,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         toasts(app, ctx, 20.0);
         caption_buttons(ui, &app.palette, app.locale);
         fastframe_titlebar::resize(ui);
-        return;
-    }
-    #[cfg(feature = "milkdrop")]
-    if app.immersive() {
-        if lyrics::immersive(app, ui) {
-            player_bar::show(app, ui);
-        }
-        lyrics::immersive_click(app, ui);
-        // The same overlays the ordinary window draws, from the same function:
-        // full screen MilkDrop and lyrics take the whole window, but Cmd+K and
-        // every dialog still open over them.
-        modals(app, ctx);
-        toasts(app, ctx, theme::PLAYER_BAR_HEIGHT + 16.0);
         return;
     }
     if titlebar_spans_window(cfg!(target_os = "macos"), fastframe_titlebar::enabled()) {
@@ -834,18 +816,12 @@ fn toast_opacity(age: f32) -> f32 {
 }
 
 /// When the toasts of these `ages` next need a frame: at once while one
-/// fades, otherwise when the next starts to fade out or, `unfaded`, leaves.
-/// `None` with no toasts.
-pub(crate) fn toast_wake(
-    ages: impl Iterator<Item = f32>,
-    unfaded: bool,
-) -> Option<std::time::Duration> {
+/// fades, otherwise when the next starts to fade out. `None` with no toasts.
+pub(crate) fn toast_wake(ages: impl Iterator<Item = f32>) -> Option<std::time::Duration> {
     let life = crate::app::TOAST_LIFETIME.as_secs_f32();
     ages.map(|age| {
         let fades_out = life - TOAST_FADE_OUT;
-        let wait = if unfaded {
-            life - age
-        } else if age < TOAST_FADE_IN || age >= fades_out {
+        let wait = if age < TOAST_FADE_IN || age >= fades_out {
             0.0
         } else {
             fades_out - age
@@ -916,14 +892,12 @@ mod toast_tests {
     /// the next fade otherwise. Unfaded, they wait until one leaves.
     #[test]
     fn toasts_wake_the_window_only_to_fade() {
-        let wake = |ages: &[f32], unfaded| toast_wake(ages.iter().copied(), unfaded);
-        assert_eq!(wake(&[], false), None);
-        assert_eq!(wake(&[0.05], false), Some(Duration::ZERO));
-        let held = wake(&[1.0], false).unwrap().as_secs_f32();
+        let wake = |ages: &[f32]| toast_wake(ages.iter().copied());
+        assert_eq!(wake(&[]), None);
+        assert_eq!(wake(&[0.05]), Some(Duration::ZERO));
+        let held = wake(&[1.0]).unwrap().as_secs_f32();
         assert!((held - 1.8).abs() < 1e-3, "{held}");
-        assert_eq!(wake(&[1.0, 2.9], false), Some(Duration::ZERO));
-        let leaves = wake(&[1.0], true).unwrap().as_secs_f32();
-        assert!((leaves - 2.2).abs() < 1e-3, "{leaves}");
+        assert_eq!(wake(&[1.0, 2.9]), Some(Duration::ZERO));
         assert!(toast_opacity(0.05) < 0.5);
         assert_eq!(toast_opacity(1.0), 1.0);
         assert!(toast_opacity(3.1) < 0.5);

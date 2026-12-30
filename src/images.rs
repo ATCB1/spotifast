@@ -792,7 +792,7 @@ const PALETTE_SHARE: f32 = 0.06;
 const PALETTE_HUE_GAP: f32 = 1.0 / 12.0;
 
 /// The colours that represent an album cover, at most four,
-/// for the player bar's visualizer to sweep across. The first is the cover's
+/// as the interface's tint reads them. The first is the cover's
 /// accent, suitable for tinting a dark or light surface: the most common
 /// saturated hue, with its lightness pulled into a range that still reads as
 /// a background. The rest are the cover's other hues, the most common first,
@@ -820,7 +820,7 @@ pub fn art_palette(bytes: &[u8]) -> Result<Vec<[u8; 3]>, String> {
         }
     }
     // The accent leads whatever its group weighs: it is the colour the
-    // interface is tinted with, and the visualizer's bass when it is a hue.
+    // interface is tinted with.
     groups[1..].sort_by_key(|(weight, _)| std::cmp::Reverse(*weight));
     let accent = groups[0].1;
     Ok(std::iter::once(accent)
@@ -842,8 +842,8 @@ pub fn has_hue([r, g, b]: [u8; 3]) -> bool {
 }
 
 /// Whether a palette can tell two colours apart: two hues far enough round
-/// the colour wheel, or a hue and a grey. Two greys are one colour, as the
-/// visualizer would draw them.
+/// the colour wheel, or a hue and a grey. Two greys are one colour, as
+/// they look.
 fn distinct_colours(a: [u8; 3], b: [u8; 3]) -> bool {
     match (has_hue(a), has_hue(b)) {
         (true, true) => {
@@ -2364,7 +2364,7 @@ mod tests {
         bytes
     }
 
-    /// The visualizer sweeps across a cover's own colours: the accent first,
+    /// A cover's colours are its own: the accent first,
     /// then each other hue it shows enough of, while a few stray pixels and a
     /// white border colour nothing.
     #[test]
@@ -2384,8 +2384,7 @@ mod tests {
         assert_eq!(hue(palette[1]), hue(red), "{palette:?}");
     }
 
-    /// Shades of one hue are one colour, and so are a cover's greys: the
-    /// visualizer would draw each the same.
+    /// Shades of one hue are one colour, and so are a cover's greys.
     #[test]
     fn the_palette_counts_shades_of_one_hue_once() {
         let image = image::RgbImage::from_fn(48, 48, |x, _| {
@@ -2402,7 +2401,7 @@ mod tests {
         assert!(!has_hue(palette[1]), "{palette:?}");
     }
 
-    /// A cover with many hues gives the visualizer at most four.
+    /// A cover with many hues gives at most four.
     #[test]
     fn the_palette_holds_at_most_four_colours() {
         let hues = [

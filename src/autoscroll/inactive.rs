@@ -11,7 +11,6 @@ pub struct Autoscroll {
 pub struct Outcome {
     pub scrolling: bool,
     pub stop_following_lyrics: bool,
-    pub playlist_scroll: Option<usize>,
 }
 
 impl Autoscroll {

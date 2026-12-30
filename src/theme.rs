@@ -1129,10 +1129,10 @@ pub fn repaint_after(ctx: &egui::Context, interval: std::time::Duration) {
     ctx.request_repaint_after(interval);
 }
 
-/// Asks for a moving visualiser's next frame at `rate` frames a second, from
-/// [`crate::power::visualiser_fps`]: 0 is the display's own rate, and `None`
+/// Asks for a moving part's next frame at `rate` frames a second, from
+/// [`crate::power::live_fps`]: 0 is the display's own rate, and `None`
 /// asks for nothing, since nobody can see it.
-pub fn visualiser_frame(ctx: &egui::Context, rate: Option<u32>) {
+pub fn live_frame(ctx: &egui::Context, rate: Option<u32>) {
     let Some(rate) = rate else {
         return;
     };
@@ -1143,13 +1143,13 @@ pub fn visualiser_frame(ctx: &egui::Context, rate: Option<u32>) {
         return;
     }
     let interval = 1.0 / f64::from(rate);
-    let id = egui::Id::unique("visualiser-frame-due");
+    let id = egui::Id::unique("live-frame-due");
     let now = ctx.input(|input| input.time);
     let pass = ctx.cumulative_pass_nr();
     let (mut due, seen) = ctx
         .data(|data| data.get_temp::<(f64, u64)>(id))
         .unwrap_or((now, u64::MAX));
-    // Count each pass once, however many visualisers it draws.
+    // Count each pass once, however many moving parts it draws.
     if seen != pass {
         due = next_beat(due, now, interval);
     }
@@ -1840,23 +1840,23 @@ pub(crate) mod tests {
         }
     }
 
-    /// A visualiser nobody can see asks for no frames at all.
+    /// A moving part nobody can see asks for no frames at all.
     #[test]
-    fn an_unseen_visualiser_asks_for_no_frame() {
+    fn an_unseen_moving_part_asks_for_no_frame() {
         let ctx = egui::Context::default();
         let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let seen = std::sync::Arc::clone(&asked);
         ctx.set_request_repaint_callback(move |_| {
             seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
-        visualiser_frame(&ctx, None);
+        live_frame(&ctx, None);
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 0);
-        visualiser_frame(&ctx, Some(30));
+        live_frame(&ctx, Some(30));
         assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     /// Frames drawn in one second of a display refreshing `hz` times, when
-    /// the visualiser asks for `rate`: each frame lands on the first refresh
+    /// a moving part asks for `rate`: each frame lands on the first refresh
     /// at or after it is due.
     fn frames_in_a_second(hz: u32, rate: u32) -> u32 {
         let refresh = 1.0 / f64::from(hz);
@@ -1876,7 +1876,7 @@ pub(crate) mod tests {
     /// The beat holds the rate asked for whether or not the display divides
     /// it, and a rate equal to the display's draws every refresh.
     #[test]
-    fn the_visualiser_keeps_its_beat_on_any_display() {
+    fn a_moving_part_keeps_its_beat_on_any_display() {
         assert_eq!(frames_in_a_second(144, 144), 144, "no slipped refreshes");
         assert_eq!(frames_in_a_second(60, 60), 60);
         assert_eq!(frames_in_a_second(144, 72), 72);
@@ -1890,7 +1890,7 @@ pub(crate) mod tests {
     /// A frame something else asked for keeps the beat, and a pause starts
     /// it again from now instead of rushing frames to catch up.
     #[test]
-    fn the_visualiser_beat_ignores_extra_frames_and_restarts_after_a_pause() {
+    fn the_beat_ignores_extra_frames_and_restarts_after_a_pause() {
         let interval = 1.0 / 60.0;
         assert_eq!(next_beat(1.0, 0.99, interval), 1.0, "early frame");
         assert_eq!(next_beat(1.0, 1.0, interval), 1.0 + interval);

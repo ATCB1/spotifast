@@ -58,6 +58,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
             super::window_controls_reservation(ui.ctx(), true, false, ui.available_width());
         ui.add_space(window_controls.queue_top);
         let mut close = false;
+        let mut lyrics = false;
         egui::Sides::new().shrink_left().show(
             ui,
             |ui| {
@@ -79,10 +80,30 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                     &gettext(locale, "Close"),
                 )
                 .clicked();
+                // The same place in the Lyrics panel comes back here.
+                let wordless = app.lyrics_wordless();
+                ui.add_enabled_ui(!wordless, |ui| {
+                    lyrics = theme::icon_button(
+                        ui,
+                        Icon::Mic,
+                        18.0,
+                        palette.secondary,
+                        palette.text,
+                        &if wordless {
+                            gettext(locale, "No lyrics for this song")
+                        } else {
+                            gettext(locale, "Show the lyrics")
+                        },
+                    )
+                    .clicked();
+                });
             },
         );
         if close {
             app.actions.push(Action::ToggleNowPlayingPanel);
+        }
+        if lyrics {
+            app.actions.push(Action::ToggleLyricsPanel);
         }
         ui.add_space(12.0);
         egui::ScrollArea::vertical()
@@ -397,7 +418,7 @@ fn words(app: &mut App, ui: &mut egui::Ui, now: &NowPlaying, lyrics: &crate::lyr
     // Be there when the next line starts, unless nobody can see it.
     if now.playing
         && lyrics.synced
-        && app.visualiser_fps().is_some()
+        && app.live_fps().is_some()
         && let Some(next) = lyrics
             .lines
             .get(active.map_or(0, |index| index + 1))
