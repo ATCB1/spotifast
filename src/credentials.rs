@@ -337,6 +337,121 @@ impl ProtectedStore for NativeStore {
     }
 }
 
+/// Keeps every grant of a profile in one keychain item. macOS asks about
+/// each item by itself, and asks again after every update of a copy without
+/// an Apple certificate, whose permission holds for one exact build: five
+/// items meant that many rounds of the same question. Items an earlier
+/// version made are moved in as they are read.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct OneItem<P> {
+    items: P,
+    /// What each profile's item holds, read once: the grants by their keys.
+    held: std::collections::HashMap<String, std::collections::BTreeMap<String, String>>,
+    /// When the item could not be read, so that the other grants of the same
+    /// start do not each put the question again.
+    refused: Option<(Error, std::time::Instant)>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<P: ProtectedStore> OneItem<P> {
+    /// How long one refusal answers for the grants asked for after it.
+    const REFUSAL: Duration = Duration::from_secs(30);
+
+    fn profile(key: &str) -> &str {
+        key.rsplit_once(':').map_or(key, |(profile, _)| profile)
+    }
+
+    fn item(profile: &str) -> String {
+        format!("{profile}:all")
+    }
+
+    fn hold(&mut self, profile: &str) -> Result<(), Error> {
+        if self.held.contains_key(profile) {
+            return Ok(());
+        }
+        if let Some((error, _)) = self.refused.filter(|(_, at)| at.elapsed() < Self::REFUSAL) {
+            return Err(error);
+        }
+        let read = self.items.read(&Self::item(profile));
+        self.refused = read
+            .as_ref()
+            .err()
+            .map(|error| (*error, std::time::Instant::now()));
+        let grants = match read? {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?,
+            None => Default::default(),
+        };
+        self.held.insert(profile.into(), grants);
+        Ok(())
+    }
+
+    /// Writes a profile's grants with `key` set or taken out.
+    fn put(&mut self, key: &str, secret: Option<&[u8]>) -> Result<(), Error> {
+        let profile = Self::profile(key).to_owned();
+        let mut grants = match self.hold(&profile) {
+            Ok(()) => self.held.get(&profile).cloned().unwrap_or_default(),
+            // An item nothing can be read from holds nothing to keep.
+            Err(Error::Invalid) => Default::default(),
+            Err(error) => return Err(error),
+        };
+        match secret {
+            Some(secret) => {
+                let secret = String::from_utf8(secret.to_vec()).map_err(|_| Error::Invalid)?;
+                grants.insert(key.into(), secret);
+            }
+            None => {
+                if grants.remove(key).is_none() {
+                    return Ok(());
+                }
+            }
+        }
+        let item = Self::item(&profile);
+        if grants.is_empty() {
+            self.items.delete(&item)?;
+        } else {
+            let bytes = serde_json::to_vec(&grants).map_err(|_| Error::Invalid)?;
+            self.items.write(&item, &bytes)?;
+            if self.items.read(&item)?.as_deref() != Some(bytes.as_slice()) {
+                return Err(Error::Verification);
+            }
+        }
+        self.held.insert(profile, grants);
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<P: ProtectedStore> ProtectedStore for OneItem<P> {
+    fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        let profile = Self::profile(key).to_owned();
+        self.hold(&profile)?;
+        if let Some(secret) = self.held.get(&profile).and_then(|grants| grants.get(key)) {
+            return Ok(Some(secret.clone().into_bytes()));
+        }
+        let Some(secret) = self.items.read(key)? else {
+            return Ok(None);
+        };
+        // The grant is good either way; an item left behind is moved on the
+        // next start.
+        if self.put(key, Some(&secret)).is_ok() {
+            let _ = self.items.delete(key);
+        }
+        Ok(Some(secret))
+    }
+    fn write(&mut self, key: &str, secret: &[u8]) -> Result<(), Error> {
+        self.put(key, Some(secret))?;
+        // An older item of its own would outlive a sign-out.
+        let _ = self.items.delete(key);
+        Ok(())
+    }
+    fn delete(&mut self, key: &str) -> Result<(), Error> {
+        let own = self.items.delete(key);
+        self.put(key, None)?;
+        own
+    }
+}
+
 /// Credential Manager first, and a copy sealed for this Windows user in the
 /// state directory. On some machines Credential Manager refuses the write
 /// (#748) or drops the entries during a restart (#815); the sealed copy then
@@ -797,7 +912,9 @@ impl Store {
         } else {
             Box::new(NativeStore::default())
         };
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        let backend = Box::new(OneItem::<NativeStore>::default());
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let backend = Box::new(NativeStore::default());
         Self::with_backend(dirs, backend)
     }
@@ -1337,6 +1454,108 @@ mod tests {
             ),
             Ok(())
         );
+    }
+
+    /// The keychain is asked about one item however many grants there are,
+    /// and an item an earlier version made is asked about once more, to move
+    /// it in.
+    #[test]
+    fn a_profile_s_grants_share_one_item() {
+        #[derive(Default)]
+        struct Counted {
+            values: HashMap<String, Vec<u8>>,
+            /// Reads of items that exist: the ones macOS may ask about.
+            asked: Vec<String>,
+        }
+        impl ProtectedStore for Counted {
+            fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+                let value = self.values.get(key).cloned();
+                if value.is_some() {
+                    self.asked.push(key.into());
+                }
+                Ok(value)
+            }
+            fn write(&mut self, key: &str, secret: &[u8]) -> Result<(), Error> {
+                self.values.insert(key.into(), secret.to_vec());
+                Ok(())
+            }
+            fn delete(&mut self, key: &str) -> Result<(), Error> {
+                self.values.remove(key);
+                Ok(())
+            }
+        }
+        let mut store = OneItem::<Counted>::default();
+        for slot in ["playback", "personal-web", "soloist-key"] {
+            store
+                .items
+                .values
+                .insert(format!("me:{slot}"), slot.as_bytes().to_vec());
+        }
+        let grants = |store: &mut OneItem<Counted>| {
+            ["playback", "personal-web", "soloist-key", "shared-web"]
+                .map(|slot| store.read(&format!("me:{slot}")).unwrap())
+        };
+        let kept = [
+            Some(b"playback".to_vec()),
+            Some(b"personal-web".to_vec()),
+            Some(b"soloist-key".to_vec()),
+            None,
+        ];
+        assert_eq!(grants(&mut store), kept);
+        assert_eq!(
+            store.items.values.keys().collect::<Vec<_>>(),
+            ["me:all"],
+            "the items of their own are gone"
+        );
+
+        // The next start.
+        let mut store = OneItem {
+            items: Counted {
+                values: store.items.values,
+                asked: Vec::new(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(grants(&mut store), kept);
+        assert_eq!(store.items.asked, ["me:all"], "one question");
+
+        // Another profile's grants are not this one's.
+        assert_eq!(store.read("other:playback"), Ok(None));
+        store.write("me:playback", b"newer").unwrap();
+        assert_eq!(store.read("me:playback"), Ok(Some(b"newer".to_vec())));
+        for slot in ["playback", "personal-web", "soloist-key"] {
+            store.delete(&format!("me:{slot}")).unwrap();
+        }
+        assert!(store.items.values.is_empty(), "signed out leaves nothing");
+    }
+
+    /// One "Deny" answers for every grant of the same start, and nothing is
+    /// written over an item that could not be read.
+    #[test]
+    fn a_refused_item_is_asked_about_once_and_left_alone() {
+        let fake = Arc::new(Mutex::new(Fake {
+            read_error: Some(Error::Locked),
+            ..Default::default()
+        }));
+        fake.lock()
+            .unwrap()
+            .values
+            .insert("me:all".into(), br#"{"me:playback":"kept"}"#.to_vec());
+        let mut store = OneItem {
+            items: Backend(fake.clone()),
+            held: Default::default(),
+            refused: None,
+        };
+        assert_eq!(store.read("me:playback"), Err(Error::Locked));
+        fake.lock().unwrap().read_error = None;
+        assert_eq!(store.read("me:soloist-key"), Err(Error::Locked));
+        assert_eq!(store.write("me:playback", b"new"), Err(Error::Locked));
+        assert_eq!(
+            fake.lock().unwrap().values["me:all"],
+            br#"{"me:playback":"kept"}"#
+        );
+        store.refused = None;
+        assert_eq!(store.read("me:playback"), Ok(Some(b"kept".to_vec())));
     }
 
     #[derive(Default)]
