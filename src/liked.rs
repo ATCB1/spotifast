@@ -656,7 +656,8 @@ impl LikedSongs {
             }
         }
         removed.sort_unstable();
-        additions.sort_by(|a, b| b.added_at.cmp(&a.added_at));
+        // As times, not as text: a time on a round fraction is written shorter.
+        additions.sort_by_key(|track| std::cmp::Reverse(track_timestamp(track)));
         let shift = Shift {
             added: additions.len() as u32,
             removed,
